@@ -1072,10 +1072,15 @@
   // 到期时间非法时：输入框标红 + 命令框输出错误注释（以 # 开头，误复制到终端也只是注释）
   var UI_ERRORS = [];
   function uiError(msg) { UI_ERRORS.push(msg); }
+  var EXPIRE_ERR_MSG = '到期时间（TELEMT_EXPIRE）格式错误：应为 YYYY-MM-DD HH:MM:SS，如 2099-12-01 23:59:59';
   function expireErr(id) {
-    $id(id).classList.add('err');
-    uiError('到期时间（TELEMT_EXPIRE）格式错误：应为 YYYY-MM-DD HH:MM:SS，如 2099-12-01 23:59:59');
-    return '# ⚠️ 到期时间（TELEMT_EXPIRE）格式错误：应为 YYYY-MM-DD HH:MM:SS，如 2099-12-01 23:59:59';
+    var el = $id(id);
+    if (el) {
+      el.classList.add('err');
+      el.setAttribute('title', EXPIRE_ERR_MSG);
+    }
+    uiError(EXPIRE_ERR_MSG);
+    return '# ⚠️ ' + EXPIRE_ERR_MSG;
   }
   // 顶部共享错误横幅（端口冲突、格式错误等），两个 Tab 共用
   function setGlobalErr(msgs) {
@@ -1096,7 +1101,7 @@
   }
   function expireClear(id) {
     var e = $id(id);
-    if (e) e.classList.remove('err');
+    if (e) { e.classList.remove('err'); e.removeAttribute('title'); }
   }
   // sb.sh 要求字符串值用英文单引号包裹；数字裸写
   function qv(v) {
@@ -1422,12 +1427,12 @@
   }
 
   /* ---------------- Telemt 用户管理 ---------------- */
-  function mgPortClear() {
-    var el = $id('mg-port');
+  function mgFieldClear(id) {
+    var el = $id(id);
     if (el) { el.classList.remove('err'); el.removeAttribute('title'); }
   }
-  function mgPortErr(msg) {
-    var el = $id('mg-port');
+  function mgFieldErr(id, msg) {
+    var el = $id(id);
     if (el) {
       el.classList.add('err');
       el.setAttribute('title', msg);
@@ -1435,12 +1440,15 @@
     uiError(msg);
     return '# ⚠️ ' + msg;
   }
+  function mgPortClear() { mgFieldClear('mg-port'); }
+  function mgPortErr(msg) { return mgFieldErr('mg-port', msg); }
   function buildMg() {
     // ④ 勾选文案里的主账号名跟随 ② TELEMT_USER 输入实时变化
     var mu = $id('mg-main-user');
     if (mu) mu.textContent = val('mtpn-user') || 'admin';
     expireClear('mg-expire');
     mgPortClear();
+    mgFieldClear('mg-user');
     var mode = val('mtpn-mode');
     var ready = $id('mg-ready') && $id('mg-ready').checked;
     if (mode !== 'telemt' || !ready) return '';
@@ -1450,7 +1458,7 @@
     var fetcher = dl === 'curl' ? ('curl -Ls ' + URLS.mtpnew) : ('wget -qO- ' + URLS.mtpnew);
     var user = val('mg-user');
     if (c === 'users') return 'bash <(' + fetcher + ') users';
-    if (!user) return '# ⚠️ 请先填写「子账号（TELEMT_USER）」';
+    if (!user) return mgFieldErr('mg-user', '请先填写「子账号（TELEMT_USER）」');
     var envs = [['TELEMT_USER', qv(user)]];
     if (c === 'adduser' || c === 'moduser') {
       var mgExp = val('mg-expire');
@@ -1466,6 +1474,11 @@
           }
           return mgPortErr('专属端口（' + mgPort + '）不是合法端口：必须是 1-65535 的整数' +
             (c === 'moduser' ? '，或 0 恢复共享端口' : ''));
+        }
+        // 专属端口不能和 MTProxy 监听端口相同，否则服务端会端口冲突
+        var mainPort = val('mtpn-port');
+        if (mgPort !== '0' && isValidPort(mainPort) && +mgPort === +mainPort) {
+          return mgPortErr('专属端口（' + mgPort + '）与 MTProxy 监听端口（' + mainPort + '）相同：请改用其他端口');
         }
         envs.push(['TELEMT_DEDICATED_PORT', mgPort]);
       }
@@ -1490,6 +1503,7 @@
         // 未启用 Argo：恢复默认值并清空专属字段
         $id('agn').value = ''; $id('agk').value = '';
         $id('argo_cf_host').value = ''; $id('argo_cf_pt').value = ''; $id('argo_pt').value = '';
+        $id('argo-mode').value = 'shared';
         $id('tunnel-type').value = 'fixed';
         ['argo_vmess_cf_host','argo_vmess_cf_pt',
          'argo_vless_cf_host','argo_vless_cf_pt',
@@ -1967,6 +1981,33 @@
     return cmd + '  # ' + warns.map(function (c) { return '⚠️ ' + c; }).join('；');
   }
 
+  // 勾选了「启用 Argo / WS-CDN」却一个协议都没选：命令里不会出现对应参数，显式提示避免界面显示已启用但命令没生效
+  function checkArgoWsCdnSelection() {
+    if (currentTab() !== 'sb') return [];
+    var msgs = [];
+    if (val('argo-on') === 'on' && !argoAny()) {
+      msgs.push('已启用 Argo 但未勾选任何 Argo 协议：命令不会包含 argo 参数（请在 ② 勾选协议，或把「启用 Argo」设为不启用）');
+    }
+    if (val('ws-cdn-on') === 'on' && !wsCdnAny()) {
+      msgs.push('已启用 WS-CDN 但未勾选任何协议：命令不会包含 ws_cdn 参数（请在 ③ 勾选协议，或把「启用 WS-CDN」设为不启用）');
+    }
+    return msgs;
+  }
+  // 固定隧道需要同时填写域名与 Token；缺失时命令里不会有 agn/agk，脚本无法建立固定隧道
+  function checkArgoTunnel() {
+    if (currentTab() !== 'sb' || val('argo-on') !== 'on' || !argoAny()) return [];
+    if (val('tunnel-type') === 'fixed' && (!val('agn') || !val('agk'))) {
+      return ['已选择 Argo 固定隧道但未填写「固定隧道域名」或「隧道 Token」：命令不会带齐 agn / agk，无法建立固定隧道（请补全，或把隧道类型改为临时隧道）'];
+    }
+    return [];
+  }
+  function clearFormErrMarks() {
+    [].forEach.call(document.querySelectorAll('.tabpane.active .err'), function (el) {
+      el.classList.remove('err');
+      el.removeAttribute('title');
+    });
+  }
+
   function regen() {
     UI_ERRORS = [];
     syncMgFields();
@@ -1978,33 +2019,52 @@
     syncWsCdn();
     syncDirectHost();
     syncReport();
-    var conflicts = checkPortConflict();
-    var portBad = checkPortRange();
-    var s5req = checkSocks5Required();
-    var ngReq = checkNginxRequired();
-    var rpReq = checkReportRequired();
-    var wsSni = checkWsCdnSni();
-    var dhBad = checkDirectHost();
     syncTunnelType();
+    var tab = currentTab();
+    // 管理动作（del / list / 重启服务等）只生成裸命令、不下发任何环境变量：
+    // 此时不要用环境字段的校验结果给命令追加警告，也不要把无关错误放进顶部横幅
+    var isMgmt = tab === 'sb'
+      ? SB_MGMT_TAILS.indexOf(val('sb-tail') || 'rep') >= 0
+      : MTPN_MGMT_TAILS.indexOf(val('mtpn-tail') || 'rep') >= 0;
+    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], dhBad = [], protoSel = [], argoTun = [];
+    if (isMgmt) {
+      clearFormErrMarks();
+    } else {
+      conflicts = checkPortConflict();
+      portBad = checkPortRange();
+      s5req = checkSocks5Required();
+      ngReq = checkNginxRequired();
+      rpReq = checkReportRequired();
+      wsSni = checkWsCdnSni();
+      dhBad = checkDirectHost();
+      protoSel = checkArgoWsCdnSelection();
+      argoTun = checkArgoTunnel();
+    }
     var warnList = [];
-    [conflicts, portBad, s5req, ngReq, rpReq, wsSni, dhBad].forEach(function (arr) {
-      arr.forEach(function (c) { warnList.push(c); });
-    });
-    $id('cmd').value = withWarn(currentTab() === 'sb' ? buildSb() : buildMtpNew(), warnList);
+    if (!isMgmt) {
+      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, dhBad, protoSel, argoTun].forEach(function (arr) {
+        arr.forEach(function (c) { warnList.push(c); });
+      });
+    }
+    $id('cmd').value = withWarn(tab === 'sb' ? buildSb() : buildMtpNew(), warnList);
     LAST_GEN = $id('cmd').value;
     // 隐藏标签页不生成/校验 mg 输出：否则 MTP 专属字段的错误会漏到 sb 标签页的横幅里
-    if (currentTab() === 'mtpnew') {
+    if (tab === 'mtpnew') {
       var mo = $id('mg-out');
       mo.value = withWarn(buildMg(), warnList);
       autoGrow(mo);
     }
-    if (conflicts.length) uiError('存在端口冲突：' + conflicts.join('；'));
-    if (portBad.length) uiError(portBad.join('；'));
-    if (s5req.length) uiError(s5req.join('；'));
-    if (ngReq.length) uiError(ngReq.join('；'));
-    if (rpReq.length) uiError(rpReq.join('；'));
-    if (wsSni.length) uiError(wsSni.join('；'));
-    if (dhBad.length) uiError(dhBad.join('；'));
+    if (!isMgmt) {
+      if (conflicts.length) uiError('存在端口冲突：' + conflicts.join('；'));
+      if (portBad.length) uiError(portBad.join('；'));
+      if (s5req.length) uiError(s5req.join('；'));
+      if (ngReq.length) uiError(ngReq.join('；'));
+      if (rpReq.length) uiError(rpReq.join('；'));
+      if (wsSni.length) uiError(wsSni.join('；'));
+      if (dhBad.length) uiError(dhBad.join('；'));
+      if (protoSel.length) uiError(protoSel.join('；'));
+      if (argoTun.length) uiError(argoTun.join('；'));
+    }
     setGlobalErr(UI_ERRORS);
     renumberCards();
   }
@@ -2037,6 +2097,11 @@
       c = src.charAt(i);
       if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\\') { i++; continue; }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
+      if (c === ';' || c === '&' || c === '|') {
+        while (i < n && src.charAt(i) === c) i++;
+        out.push(c);
+        continue;
+      }
       if (c === '<' && src.charAt(i + 1) === '(') {
         start = i; depth = 0;
         while (i < n) {
@@ -2072,13 +2137,13 @@
             v += c; i++;
           }
         } else {
-          while (i < n && !/[\s\\]/.test(src.charAt(i))) { v += src.charAt(i); i++; }
+          while (i < n && !/[\s\\;|&]/.test(src.charAt(i))) { v += src.charAt(i); i++; }
         }
         out.push({ k: m[1], v: v });
         continue;
       }
       w = '';
-      while (i < n && !/[\s]/.test(src.charAt(i))) { w += src.charAt(i); i++; }
+      while (i < n && !/[\s;|&]/.test(src.charAt(i))) { w += src.charAt(i); i++; }
       out.push(w);
     }
     return out;
@@ -2109,8 +2174,10 @@
       }
     });
     var tail = words.filter(function (w) {
-      // 忽略 sudo / env 前缀和 bash / sh 路径（/bin/bash 等），其余才算尾部动作
-      return w !== 'sudo' && w !== 'env' && !/^(?:.*\/)?(?:bash|sh)$/.test(w) && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
+      // 忽略 shell 前缀/包装词（sudo / env / export / command / exec 及带路径写法），以及环境赋值之间可能出现的分隔符
+      if (/^(?:.*\/)?(?:sudo|env|export|command|exec|bash|sh)$/.test(w)) return false;
+      if (w === ';' || w === '&' || w === '|' || w === '&&' || w === '||') return false;
+      return w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
     }).join(' ');
     var script = fetchScript;
     if (!script) {
@@ -2240,14 +2307,16 @@
     if (e.REPORT_FLAG) put('report-flag', e.REPORT_FLAG === '1' ? '1' : '');
     if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', String(e.OS_TUNE_ON_INSTALL) === '0' ? '0' : '');
     if (e.OS_TUNE) put('os-tune-on', String(e.OS_TUNE) === '0' ? '0' : '');
-    var tunnelType = String(e.TUNNEL_TYPE || '').toLowerCase();
-    if (e.AGN || e.AGK || tunnelType === 'fixed') put('tunnel-type', 'fixed');
-    else if (tunnelType) put('tunnel-type', 'tmp');
-
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
     var argoSep = String(e.ARGO_MODE || '').toLowerCase() === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
-    if (argo.length || argoSep || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT) {
+    var argoMentioned = !!(argo.length || argoSep || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT);
+    // 隧道类型：显式 TUNNEL_TYPE 优先；带 agn/agk 视为固定隧道；只出现 argo 参数（无 agn/agk）则生成时用的是临时隧道
+    var tunnelType = String(e.TUNNEL_TYPE || '').trim().toLowerCase();
+    if (tunnelType === 'tmp' || tunnelType === 'temporary' || tunnelType === 'temp') put('tunnel-type', 'tmp');
+    else if (tunnelType === 'fixed' || e.AGN || e.AGK) put('tunnel-type', 'fixed');
+    else if (argoMentioned) put('tunnel-type', 'tmp');
+    if (argoMentioned) {
       put('argo-on', 'on');
       put('argo-mode', argoSep ? 'separate' : 'shared');
       argo.forEach(function (x) { on('argo-' + x, true); });
