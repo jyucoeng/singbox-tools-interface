@@ -1284,6 +1284,11 @@
     var v = val(id);
     if (v && !isIpLike(v)) envs.push([k, qv(v)]);
   }
+  // 直连协议的 SNI 只在对应端口有效时下发：端口为空或非法时 SNI 不会生效
+  function strPortSniEnv(k, sniId, portId, envs) {
+    if (!isValidPort(val(portId))) return;
+    strEnv(k, sniId, envs);
+  }
 
   function buildSb() {
     var tail = val('sb-tail') || 'rep';
@@ -1302,15 +1307,15 @@
     if (val('direct-host-on') === 'on' && dhVal && isDomain(dhVal)) {
       strEnv('direct_host', 'direct_host', envs);
     }
-    strEnv('hy_sni', 'hy_sni', envs);
-    strEnv('vl_sni', 'vl_sni', envs);
-    strEnv('tu_sni', 'tu_sni', envs);
-    strEnv('any_sni', 'any_sni', envs);
+    strPortSniEnv('hy_sni', 'hy_sni', 'hypt', envs);
+    strPortSniEnv('vl_sni', 'vl_sni', 'vlrt', envs);
+    strPortSniEnv('tu_sni', 'tu_sni', 'tupt', envs);
+    strPortSniEnv('any_sni', 'any_sni', 'anypt', envs);
     // 直连协议端口
     ['hypt', 'vlrt', 'tupt', 'anypt'].forEach(function (k) { numEnv(k, k, envs); });
     // Argo 多选（勾选协议即启用；任一生效才写 argo 列表）
+    var argoArr = [];
     if (val('argo-on') === 'on') {
-      var argoArr = [];
       if (isChecked('argo-vmess')) argoArr.push('vmess');
       if (isChecked('argo-vless')) argoArr.push('vless');
       if (isChecked('argo-trojan')) argoArr.push('trojan');
@@ -1362,7 +1367,8 @@
     strEnv('agk', 'agk', envs);
     numEnv('argo_pt', 'argo_pt', envs);
     // argo_cf_host / argo_cf_pt：仅 Argo 且统一模式时收集（分开模式由各协议专属参数；空则回退脚本默认 saas.sin.fan）
-    if (val('argo-on') === 'on' && val('argo-mode') !== 'separate') {
+    // 未勾选任何 Argo 协议时 argo-shared 区域是隐藏的，不能把隐藏区域里的旧值带进命令
+    if (argoArr.length && val('argo-mode') !== 'separate') {
       strEnv('argo_cf_host', 'argo_cf_host', envs);
       numEnv('argo_cf_pt', 'argo_cf_pt', envs);
     }
@@ -1627,13 +1633,17 @@
     if (currentTab() !== 'sb') return [];
     var el = $id('nginx_pt');
     if (!el) return [];
-    if (val('subscribe') === 'true' && !val('nginx_pt')) {
+    var v = val('nginx_pt');
+    if (val('subscribe') === 'true' && !v) {
       el.classList.add('err');
       el.setAttribute('title', '已开启订阅：建议填写端口（留空脚本将使用默认 8080）');
       return ['已开启订阅但 Nginx 订阅端口为空：脚本将使用默认 8080'];
     }
-    el.classList.remove('err');
-    el.removeAttribute('title');
+    // 端口非空但非法时，红框/标题由 checkPortRange 负责，不能在这里清掉
+    if (!v || isValidPort(v)) {
+      el.classList.remove('err');
+      el.removeAttribute('title');
+    }
     return [];
   }
 
@@ -2082,7 +2092,10 @@
       return w !== 'bash' && w !== 'sh' && w !== 'sudo' && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
     }).join(' ');
     var script = fetchScript;
-    if (!script) script = detectScript(raw);
+    if (!script) {
+      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据
+      for (var wi = 0; wi < words.length && !script; wi++) script = detectScript(words[wi]);
+    }
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
         env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
@@ -2193,9 +2206,16 @@
       el.checked = !!val; n++;
     }
     // 1) 开关先行：sync* 会按开关清空/禁用字段，顺序反了会被吃掉
-    if (e.SOCKS5PT || e.SOCKS5_USERNAME || e.SOCKS5_PASSWORD || e.SOCKS5_IPS || e.SOCKS5_WL_FLAG) put('socks5-on', 'on');
+    // socks5_wl_flag=false 本身不代表启用了 Socks5，只有端口/账号/白名单或 true 才启用
+    if (e.SOCKS5PT || e.SOCKS5_USERNAME || e.SOCKS5_PASSWORD || e.SOCKS5_IPS || String(e.SOCKS5_WL_FLAG || '').toLowerCase() === 'true') put('socks5-on', 'on');
     if (e.DIRECT_HOST) put('direct-host-on', 'on');
-    if (e.DIRECT_HOST_ON) put('direct-host-on', e.DIRECT_HOST_ON === 'on' ? 'on' : '');
+    if (e.DIRECT_HOST_ON) {
+      // 显式 off 要覆盖前面由 DIRECT_HOST 打开的开关；支持 on / 1 / true 视为启用
+      var dho = String(e.DIRECT_HOST_ON).trim().toLowerCase();
+      var dhoOn = dho === 'on' || dho === '1' || dho === 'true';
+      var dhoEl = $id('direct-host-on');
+      if (dhoEl) { dhoEl.value = dhoOn ? 'on' : ''; n++; }
+    }
     if (e.REPORT_FLAG) put('report-flag', e.REPORT_FLAG === '1' ? '1' : '');
     if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', String(e.OS_TUNE_ON_INSTALL) === '0' ? '0' : '');
     if (e.OS_TUNE) put('os-tune-on', String(e.OS_TUNE) === '0' ? '0' : '');
