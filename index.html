@@ -170,7 +170,9 @@
     .ctl { display: flex; gap: 8px; }
     .ctl > input, .ctl > select, .ctl > textarea { flex: 1; min-width: 0; }
     .ctl > button { flex: 0 0 auto; }
-    .ctl > select.sni-pick { flex: 0 0 auto; width: auto; max-width: 230px; }
+    .ctl > select.sni-pick,
+    .ctl > select.pick-cdn,
+    .ctl > select.pick-mtpn-domain { flex: 0 0 auto; width: auto; max-width: 110px; }
     input[type="text"], select, textarea {
       width: 100%;
       background: var(--input-bg);
@@ -1277,6 +1279,11 @@
     var v = val(id);
     if (v) envs.push([k, qv(v)]);
   }
+  // WS-CDN 回源域名（SNI）不能是 IP：校验会提示，这里同步从命令里剔除，避免把非法值带进命令
+  function strSniEnv(k, id, envs) {
+    var v = val(id);
+    if (v && !isIpLike(v)) envs.push([k, qv(v)]);
+  }
 
   function buildSb() {
     var tail = val('sb-tail') || 'rep';
@@ -1331,13 +1338,13 @@
           ['vmess', 'vless', 'trojan'].forEach(function (p) {
             if (!isChecked('ws-cdn-' + p)) return;   // 未勾选的协议不写残留字段
             strEnv('ws_cdn_' + p + '_cf_host', 'ws_cdn_' + p + '_cf_host', envs);
-            strEnv('ws_cdn_' + p + '_sni', 'ws_cdn_' + p + '_sni', envs);
+            strSniEnv('ws_cdn_' + p + '_sni', 'ws_cdn_' + p + '_sni', envs);
             numEnv('ws_cdn_' + p + '_cf_pt', 'ws_cdn_' + p + '_cf_pt', envs);
           });
         } else {
           // 统一设置：只写共享变量
           strEnv('ws_cdn_cf_host', 'ws_cdn_cf_host', envs);
-          strEnv('ws_cdn_sni', 'ws_cdn_sni', envs);
+          strSniEnv('ws_cdn_sni', 'ws_cdn_sni', envs);
           numEnv('ws_cdn_cf_pt', 'ws_cdn_cf_pt', envs);
         }
       }
@@ -1726,6 +1733,10 @@
       if (f) f.style.display = (on && any && mode === 'separate' && isChecked(p[0])) ? '' : 'none';
     });
   }
+  // SNI 不能填 IP（IPv4/IPv6）：buildSb() 也会用同一判断把非法 SNI 从命令里剔除
+  function isIpLike(v) {
+    return /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || String(v).indexOf(':') >= 0;
+  }
   // WS-CDN SNI 拦截：SNI 不能填 IP（必须是真实子域名，CDN 按 Host/SNI 路由回源）
   function checkWsCdnSni() {
     var bad = [];
@@ -1747,11 +1758,11 @@
       if (!p[2]) { el.classList.remove('err'); el.removeAttribute('title'); return; }
       var v = String(el.value).trim();
       if (!v) { el.classList.remove('err'); el.removeAttribute('title'); return; }
-      var isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || v.indexOf(':') >= 0;
+      var isIp = isIpLike(v);
       if (isIp) {
         el.classList.add('err');
-        el.setAttribute('title', p[1] + ' 不能是 IP：SNI 必须填真实子域名（Host/SNI，CDN 按它路由回源）');
-        bad.push(p[1] + ' 填了 IP（' + v + '）：SNI 不能是 IP，必须填真实子域名');
+        el.setAttribute('title', p[1] + ' 不能是 IP：SNI 必须填真实子域名（Host/SNI，CDN 按它路由回源），已从命令中剔除');
+        bad.push(p[1] + ' 填了 IP（' + v + '）：SNI 不能是 IP，必须填真实子域名，已从命令中剔除');
       } else {
         el.classList.remove('err');
         el.removeAttribute('title');
@@ -1986,6 +1997,7 @@
     NOTE_TIMER = setTimeout(function () { el.style.display = 'none'; }, isErr ? 10000 : 14000);
     // 报错提示 4 秒内不被“聚焦提示”覆盖（例如点了按钮又被 focusCmd 抢走文案）
     if (isErr) { NOTE_ERR_UNTIL = Date.now() + 4000; NOTE_ERR_MSG = msg; }
+    else { NOTE_ERR_UNTIL = 0; NOTE_ERR_MSG = ''; }
   }
 
   // 把一条命令拆成 token：KEY='v' / KEY="v" / KEY=v / <(curl ...) / 裸词
@@ -2042,20 +2054,26 @@
     return out;
   }
 
+  // 从下载地址里识别脚本名：必须是路径末段的 sb.sh / sb0*.sh / mtp-new.sh，
+  // 避免把 mysb.sh、xmtp-new.sh 这类别的脚本误认成界面支持的两个脚本。
+  function detectScript(text) {
+    if (/(?:^|\/)mtp-new\.sh(?:[?#\s"'()]|$)/.test(text)) return 'mtpnew';
+    if (/(?:^|\/)sb0*\.sh(?:[?#\s"'()]|$)/.test(text)) return 'sb';
+    return '';
+  }
+
   function parseCmdText(text) {
     var raw = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     var toks = tokenizeCmd(raw);
-    var env = {}, keys = [], words = [], fetchScript = '', fetchToken = '';
+    var env = {}, keys = [], words = [], fetchScript = '', fetchToken = '', hasFetchToken = false;
     var hasContinuation = /\\\n/.test(raw);
     toks.forEach(function (t) {
       if (t && typeof t === 'object') { env[t.k.toUpperCase()] = t.v; keys.push(t.k); }
       else if (t) {
         if (t.indexOf('<(') === 0) {
+          hasFetchToken = true;
           if (!fetchToken) fetchToken = t;
-          if (!fetchScript) {
-            if (/mtp-new\.sh/.test(t)) fetchScript = 'mtpnew';
-            else if (/sb0*\.sh/.test(t)) fetchScript = 'sb';
-          }
+          if (!fetchScript) fetchScript = detectScript(t);
         }
         words.push(t);
       }
@@ -2064,10 +2082,7 @@
       return w !== 'bash' && w !== 'sh' && w !== 'sudo' && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
     }).join(' ');
     var script = fetchScript;
-    if (!script) {
-      if (/mtp-new\.sh/.test(raw)) script = 'mtpnew';
-      else if (/sb0*\.sh/.test(raw)) script = 'sb';
-    }
+    if (!script) script = detectScript(raw);
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
         env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
@@ -2083,7 +2098,7 @@
     var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
     // hasFetch：确实解析到 bash <(.../sb.sh 或 mtp-new.sh) 形式的脚本下载器。
     // 管理动作（del/list/start/users 等）本身不带 KEY=...，但依然是可识别的完整命令。
-    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript, dl: dl, lineMode: lineMode, raw: raw };
+    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript, hasFetchToken: hasFetchToken, dl: dl, lineMode: lineMode, raw: raw };
   }
 
   var SB_FORM_IDS = ['hypt', 'vlrt', 'tupt', 'anypt', 'hy_sni', 'vl_sni', 'tu_sni', 'any_sni',
@@ -2133,20 +2148,27 @@
     return String(v == null ? '' : v).split(',').map(function (x) { return x.trim().toLowerCase(); }).filter(function (x) { return !!x; });
   }
 
+  // 命令里可能出现的环境变量（大写）：反推回填前用来判断是否至少认识一项，避免把无关命令当成空设置回填并清空表单
+  var SB_KNOWN_KEYS = {
+    SOCKS5PT: 1, SOCKS5_USERNAME: 1, SOCKS5_PASSWORD: 1, SOCKS5_IPS: 1, SOCKS5_WL_FLAG: 1,
+    DIRECT_HOST: 1, DIRECT_HOST_ON: 1, REPORT_FLAG: 1, REPORT_BASE: 1, REPORT_TOKEN: 1, REPORT_MACHINE: 1, REPORT_EXCLUDE: 1,
+    OS_TUNE_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
+    WS_CDN: 1, WS_CDN_MODE: 1, WS_CDN_CF_HOST: 1, WS_CDN_SNI: 1, WS_CDN_CF_PT: 1,
+    HYPT: 1, VLRT: 1, TUPT: 1, ANYPT: 1, HY_SNI: 1, VL_SNI: 1, TU_SNI: 1, ANY_SNI: 1,
+    UUID: 1, NAME: 1, IPPZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
+  };
+  ['VMESS', 'VLESS', 'TROJAN'].forEach(function (x) {
+    SB_KNOWN_KEYS['ARGO_' + x + '_CF_HOST'] = 1; SB_KNOWN_KEYS['ARGO_' + x + '_CF_PT'] = 1;
+    SB_KNOWN_KEYS['WS_CDN_' + x + '_CF_HOST'] = 1; SB_KNOWN_KEYS['WS_CDN_' + x + '_SNI'] = 1; SB_KNOWN_KEYS['WS_CDN_' + x + '_CF_PT'] = 1;
+  });
+  var MTP_KNOWN_KEYS = {
+    PORT: 1, DOMAIN: 1, IP_MODE: 1, INSTALL_MODE: 1, SECRET: 1, TELEMT_USER: 1, TELEMT_SECRET: 1,
+    TELEMT_QUOTA: 1, TELEMT_EXPIRE: 1, TELEMT_SPEED_UP: 1, TELEMT_SPEED_DOWN: 1, TELEMT_RESET_DAY: 1, TELEMT_DEDICATED_PORT: 1
+  };
+
   function applySb(p) {
     var e = p.env, n = 0;
-    var KNOWN = {
-      SOCKS5PT: 1, SOCKS5_USERNAME: 1, SOCKS5_PASSWORD: 1, SOCKS5_IPS: 1, SOCKS5_WL_FLAG: 1,
-      DIRECT_HOST: 1, DIRECT_HOST_ON: 1, REPORT_FLAG: 1, REPORT_BASE: 1, REPORT_TOKEN: 1, REPORT_MACHINE: 1, REPORT_EXCLUDE: 1,
-      OS_TUNE_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
-      WS_CDN: 1, WS_CDN_MODE: 1, WS_CDN_CF_HOST: 1, WS_CDN_SNI: 1, WS_CDN_CF_PT: 1,
-      HYPT: 1, VLRT: 1, TUPT: 1, ANYPT: 1, HY_SNI: 1, VL_SNI: 1, TU_SNI: 1, ANY_SNI: 1,
-      UUID: 1, NAME: 1, IPPZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
-    };
-    ['VMESS', 'VLESS', 'TROJAN'].forEach(function (x) {
-      KNOWN['ARGO_' + x + '_CF_HOST'] = 1; KNOWN['ARGO_' + x + '_CF_PT'] = 1;
-      KNOWN['WS_CDN_' + x + '_CF_HOST'] = 1; KNOWN['WS_CDN_' + x + '_SNI'] = 1; KNOWN['WS_CDN_' + x + '_CF_PT'] = 1;
-    });
+    var KNOWN = SB_KNOWN_KEYS;
     function put(id, v) {
       if (v == null || v === '') return;
       var el = $id(id);
@@ -2177,12 +2199,13 @@
     if (e.REPORT_FLAG) put('report-flag', e.REPORT_FLAG === '1' ? '1' : '');
     if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', String(e.OS_TUNE_ON_INSTALL) === '0' ? '0' : '');
     if (e.OS_TUNE) put('os-tune-on', String(e.OS_TUNE) === '0' ? '0' : '');
-    if (e.AGN || e.AGK || e.TUNNEL_TYPE === 'fixed') put('tunnel-type', 'fixed');
-    else if (e.TUNNEL_TYPE) put('tunnel-type', 'tmp');
+    var tunnelType = String(e.TUNNEL_TYPE || '').toLowerCase();
+    if (e.AGN || e.AGK || tunnelType === 'fixed') put('tunnel-type', 'fixed');
+    else if (tunnelType) put('tunnel-type', 'tmp');
 
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
-    var argoSep = e.ARGO_MODE === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
+    var argoSep = String(e.ARGO_MODE || '').toLowerCase() === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
     if (argo.length || argoSep || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT) {
       put('argo-on', 'on');
       put('argo-mode', argoSep ? 'separate' : 'shared');
@@ -2205,7 +2228,7 @@
 
     // 3) WS-CDN（分开模式只写各协议专属字段，含专属回源域名 SNI，必须一并识别为 separate）
     var ws = splitList(e.WS_CDN);
-    var wsSep = e.WS_CDN_MODE === 'separate' || !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
+    var wsSep = String(e.WS_CDN_MODE || '').toLowerCase() === 'separate' || !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
       e.WS_CDN_VLESS_CF_HOST || e.WS_CDN_VLESS_CF_PT || e.WS_CDN_VLESS_SNI ||
       e.WS_CDN_TROJAN_CF_HOST || e.WS_CDN_TROJAN_CF_PT || e.WS_CDN_TROJAN_SNI);
     if (ws.length || wsSep || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
@@ -2283,8 +2306,7 @@
 
   function applyMtp(p) {
     var e = p.env, n = 0;
-    var KNOWN = { PORT: 1, DOMAIN: 1, IP_MODE: 1, INSTALL_MODE: 1, SECRET: 1, TELEMT_USER: 1, TELEMT_SECRET: 1,
-      TELEMT_QUOTA: 1, TELEMT_EXPIRE: 1, TELEMT_SPEED_UP: 1, TELEMT_SPEED_DOWN: 1, TELEMT_RESET_DAY: 1, TELEMT_DEDICATED_PORT: 1 };
+    var KNOWN = MTP_KNOWN_KEYS;
     function put(id, v) {
       if (v == null || v === '') return;
       var el = $id(id);
@@ -2344,12 +2366,26 @@
   function applyPastedCommand(text) {
     PARSE_ERR = '';
     var p = parseCmdText(text);
-    if (!p || (!p.keys.length && !p.hasFetch)) return false;
+    if (!p) return false;
+    if (p.hasFetchToken && !p.hasFetch) {
+      PARSE_ERR = '⚠️ 命令里的脚本地址不是 sb.sh / mtp-new.sh：无法识别要回填到哪个脚本，当前设置未改动。';
+      return false;
+    }
+    if (!p.keys.length && !p.hasFetch) return false;
     var tab = p.script || 'sb';
     var validTails = tab === 'sb' ? ['rep', 'ins'].concat(SB_MGMT_TAILS) : ['rep', 'ins'].concat(MTPN_MGMT_TAILS, MG_TAILS);
     if (p.tail && validTails.indexOf(p.tail) < 0) {
       PARSE_ERR = '⚠️ 未识别的尾部动作「' + p.tail + '」：无法回填成界面里的设置，当前设置未改动。';
       return false;
+    }
+    if (!p.hasFetch) {
+      // 只有 KEY=… 变量时，至少要有一项界面认识的设置；否则（如粘贴 FOO=bar）拒绝回填，避免清空当前表单
+      var known = tab === 'sb' ? SB_KNOWN_KEYS : MTP_KNOWN_KEYS;
+      var anyKnown = p.keys.some(function (k) { return !!known[String(k).toUpperCase()]; });
+      if (!anyKnown) {
+        PARSE_ERR = '⚠️ 没识别出可回填的设置：命令里的变量界面都不认识，当前设置未改动。';
+        return false;
+      }
     }
     APPLY_FAIL = [];
     switchTab(tab);
