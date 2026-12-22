@@ -1275,7 +1275,8 @@
 
   // 自由输入类端口（下拉选的 CDN 端口天然合法，不在此列）
   var PORT_KEYS = { hypt: 1, vlrt: 1, tupt: 1, anypt: 1, socks5pt: 1, argo_pt: 1, nginx_pt: 1, PORT: 1 };
-  function isValidPort(v) { return /^\d+$/.test(v) && +v >= 1 && +v <= 65535; }
+  // 端口必须是 1-65535 的十进制整数，不接受前导 0（如 080 在 shell 算术里会被当八进制）
+  function isValidPort(v) { return /^[1-9]\d{0,4}$/.test(v) && +v <= 65535; }
   function numEnv(k, id, envs) {
     var v = val(id);
     if (!v) return;
@@ -2098,8 +2099,9 @@
       if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\\') { i++; continue; }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
       if (c === ';' || c === '&' || c === '|') {
+        start = i;
         while (i < n && src.charAt(i) === c) i++;
-        out.push(c);
+        out.push(src.slice(start, i));
         continue;
       }
       if (c === '<' && src.charAt(i + 1) === '(') {
@@ -2173,23 +2175,64 @@
         words.push(t);
       }
     });
-    var tail = words.filter(function (w) {
-      // 忽略 shell 前缀/包装词（sudo / env / export / command / exec 及带路径写法），以及环境赋值之间可能出现的分隔符
-      if (/^(?:.*\/)?(?:sudo|env|export|command|exec|bash|sh)$/.test(w)) return false;
-      if (w === ';' || w === '&' || w === '|' || w === '&&' || w === '||') return false;
-      return w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
-    }).join(' ');
-    var script = fetchScript;
-    if (!script) {
-      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据
-      for (var wi = 0; wi < words.length && !script; wi++) script = detectScript(words[wi]);
+    function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec)$/.test(w); }
+    function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh)$/.test(w); }
+    function isWrapperOpt(w) { return /^-[A-Za-z-]+$/.test(w); }
+    // 支持 `curl -Ls URL | bash -s -- rep` / `wget -qO- URL | bash -s -- list` 这类管道安装命令：
+    // 左侧是下载命令（curl / wget），右侧是 shell（可带 sudo/env 前缀与 -s/-- 等参数）及尾部动作
+    var pipeIdx = words.indexOf('|');
+    var pipeRest = null;
+    if (pipeIdx > 0) {
+      var left = words.slice(0, pipeIdx);
+      var right = words.slice(pipeIdx + 1);
+      var hasDownloader = left.some(function (w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); });
+      var ri = 0;
+      while (ri < right.length && isWrapperWord(right[ri])) {
+        ri++;
+        while (ri < right.length && isWrapperOpt(right[ri])) ri++;
+      }
+      if (hasDownloader && ri < right.length && isShellWord(right[ri])) {
+        var joinedLeft = left.join(' ');
+        hasFetchToken = true;
+        fetchToken = joinedLeft;
+        fetchScript = detectScript(joinedLeft);
+        pipeRest = right.slice(ri + 1);
+        while (pipeRest.length && isWrapperOpt(pipeRest[0])) pipeRest.shift();
+      }
     }
+    var localScriptWord = '';
+    var script = fetchScript;
+    if (!script && pipeRest === null) {
+      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据
+      for (var wi = 0; wi < words.length && !script; wi++) {
+        script = detectScript(words[wi]);
+        if (script) localScriptWord = words[wi];
+      }
+    }
+    var tailWords = pipeRest !== null ? pipeRest : words;
+    if (localScriptWord) {
+      // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作
+      tailWords = tailWords.filter(function (w) { return w !== localScriptWord; });
+    }
+    var tailParts = [];
+    var wrapperOpt = false;
+    tailWords.forEach(function (w) {
+      if (isWrapperWord(w)) { wrapperOpt = true; return; }
+      if (wrapperOpt && isWrapperOpt(w)) return;
+      if (isShellWord(w) || /^[;&|]+$/.test(w) || w.indexOf('<(') === 0 || w.indexOf('=') >= 0) {
+        wrapperOpt = false;
+        return;
+      }
+      wrapperOpt = false;
+      tailParts.push(w);
+    });
+    var tail = tailParts.join(' ');
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
         env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
         env.TELEMT_DEDICATED_PORT || env.INSTALL_MODE || env.SECRET || env.IP_MODE) ? 'mtpnew' : 'sb';
     }
-    // 下载方式也从 bash <(...) 里反推，避免粘贴 wget 命令后又变回 curl
+    // 下载方式也从 bash <(...) / curl ... | bash 里反推，避免粘贴 wget 命令后又变回 curl
     var dl = '';
     if (fetchToken) {
       if (/\bwget\b/.test(fetchToken)) dl = 'wget';
@@ -2197,9 +2240,9 @@
     }
     // 有行尾反斜杠续行说明是「多行」命令；单行变量则用「单行」格式重生成
     var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
-    // hasFetch：确实解析到 bash <(.../sb.sh 或 mtp-new.sh) 形式的脚本下载器。
+    // hasFetch：确实解析到脚本下载器（bash <(.../sb.sh)、curl|bash 或本地 sb.sh/mtp-new.sh 路径）。
     // 管理动作（del/list/start/users 等）本身不带 KEY=...，但依然是可识别的完整命令。
-    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript, hasFetchToken: hasFetchToken, dl: dl, lineMode: lineMode, raw: raw };
+    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript || !!localScriptWord, hasFetchToken: hasFetchToken, dl: dl, lineMode: lineMode, raw: raw };
   }
 
   var SB_FORM_IDS = ['hypt', 'vlrt', 'tupt', 'anypt', 'hy_sni', 'vl_sni', 'tu_sni', 'any_sni',
@@ -2218,11 +2261,21 @@
     'mtpn-quota', 'mtpn-expire', 'mtpn-sup', 'mtpn-sdn', 'mtpn-reset', 'mtpn-tail',
     'mg-ready', 'mg-cmd', 'mg-user', 'mg-quota', 'mg-expire', 'mg-port', 'mg-secret', 'mg-out'];
   var DEFAULTS = {};
+  var REPORT_EX_DEFAULTS = [];
   function captureDefaults() {
     SB_FORM_IDS.concat(MTP_FORM_IDS).forEach(function (id) {
       var el = $id(id);
       if (!el) return;
       DEFAULTS[id] = { v: el.value, c: !!el.checked, a: el.getAttribute('data-auto') };
+    });
+    REPORT_EX_DEFAULTS = [];
+    [].forEach.call(document.querySelectorAll('.report-ex'), function (c) {
+      REPORT_EX_DEFAULTS.push(c.checked);
+    });
+  }
+  function resetReportExDefaults() {
+    [].forEach.call(document.querySelectorAll('.report-ex'), function (c, i) {
+      c.checked = !!REPORT_EX_DEFAULTS[i];
     });
   }
   function resetForm(tab) {
@@ -2233,6 +2286,7 @@
       else el.value = d.v;
       if (d.a !== null) el.setAttribute('data-auto', d.a);
     });
+    if (tab === 'sb') resetReportExDefaults();
   }
   function switchTab(t) {
     document.querySelectorAll('.tab').forEach(function (b) {
@@ -2389,21 +2443,26 @@
       var rmEl = $id('report-machine-auto');
       if (rmEl) rmEl.setAttribute('data-auto', '0');
     }
-    // 命令没有带 REPORT_EXCLUDE 时也要清空旧勾选，否则会把上一次表单的排除项带进重新生成的命令
+    // 自动上报开启（或命令显式带了 REPORT_EXCLUDE）时按命令清空/回填勾选；
+    // 命令没开启自动上报也没带 REPORT_EXCLUDE 时恢复默认勾选（默认排除 Socks5），避免粘贴普通命令后默认值丢失
     var ex = splitList(e.REPORT_EXCLUDE);
     var exMatched = 0;
-    document.querySelectorAll('.report-ex').forEach(function (c) { c.checked = false; });
-    ex.forEach(function (x) {
-      var found = false;
-      document.querySelectorAll('.report-ex').forEach(function (c) {
-        // 脚本支持前缀写法（vless / trojan 等）：展开成对应的全部具体协议
-        if (c.value === x || c.value.indexOf(x + '-') === 0) {
-          if (!c.checked) { c.checked = true; exMatched++; }
-          found = true;
-        }
+    if (String(e.REPORT_FLAG || '') === '1' || e.REPORT_EXCLUDE !== undefined) {
+      document.querySelectorAll('.report-ex').forEach(function (c) { c.checked = false; });
+      ex.forEach(function (x) {
+        var found = false;
+        document.querySelectorAll('.report-ex').forEach(function (c) {
+          // 脚本支持前缀写法（vless / trojan 等）：展开成对应的全部具体协议
+          if (c.value === x || c.value.indexOf(x + '-') === 0) {
+            if (!c.checked) { c.checked = true; exMatched++; }
+            found = true;
+          }
+        });
+        if (!found) APPLY_FAIL.push('REPORT_EXCLUDE=' + x);
       });
-      if (!found) APPLY_FAIL.push('REPORT_EXCLUDE=' + x);
-    });
+    } else {
+      resetReportExDefaults();
+    }
     if (e.REPORT_EXCLUDE) n += exMatched;
     if (p.tail) put('sb-tail', p.tail);
     // 命令里有、但界面不认识的变量：明确报未匹配，避免静默丢弃
