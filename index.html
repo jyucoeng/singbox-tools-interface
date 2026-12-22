@@ -145,7 +145,6 @@
     .card h3 { margin: 16px 0 8px; font-size: 15px; color: var(--acc); }
     .card h3:first-of-type { margin-top: 10px; }
     .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-    .col > .card:last-child { flex: 1 0 auto; }
     .span2 { grid-column: 1 / -1; }
     .tip { font-size: 12.5px; font-weight: 400; color: var(--sub); margin-left: 6px; }
     .note { font-size: 12.5px; color: var(--sub); margin: 8px 0 0; line-height: 1.6; overflow-wrap: anywhere; word-break: break-word; }
@@ -522,6 +521,7 @@
             </div>
           </div>
 
+          <div id="argo-tunnel-config" style="display:none">
           <div class="row">
             <label>隧道类型</label>
             <select id="tunnel-type">
@@ -543,6 +543,7 @@
             <input type="text" id="argo_pt" placeholder="默认 8001，一般不建议修改" inputmode="numeric">
           </div>
           <p class="note warn-org">⚠️ 该端口为 Cloudflare 中配置隧道的 HTTP 对应的映射端口,比如127.0.0.1:8001。</p>
+          </div>
         </div>
         </section>
 
@@ -1048,6 +1049,8 @@
   var isChecked = function (x) { var e = $id(x); return !!e && e.checked; };
   // WS-CDN 是否启用：与 sb00.sh 的 "ws_cdn=<协议列表>" 对齐——勾选了任一协议即视为启用，无独立主开关
   var wsCdnAny = function () { return isChecked('ws-cdn-vmess') || isChecked('ws-cdn-vless') || isChecked('ws-cdn-trojan'); };
+  // Argo 是否勾选了至少一个协议：未勾选时不展示/不下发隧道配置
+  var argoAny = function () { return isChecked('argo-vmess') || isChecked('argo-vless') || isChecked('argo-trojan'); };
 
   var BASE = 'https://raw.githubusercontent.com/jyucoeng/singbox-tools/refs/heads/main/';
   var URLS = {
@@ -1362,15 +1365,16 @@
       envs.push(['socks5_wl_flag', 'true']);
       strEnv('socks5_ips', 'socks5-ips', envs);
     }
-    // Argo 隧道 / CDN / 订阅
-    strEnv('agn', 'agn', envs);
-    strEnv('agk', 'agk', envs);
-    numEnv('argo_pt', 'argo_pt', envs);
-    // argo_cf_host / argo_cf_pt：仅 Argo 且统一模式时收集（分开模式由各协议专属参数；空则回退脚本默认 saas.sin.fan）
-    // 未勾选任何 Argo 协议时 argo-shared 区域是隐藏的，不能把隐藏区域里的旧值带进命令
-    if (argoArr.length && val('argo-mode') !== 'separate') {
-      strEnv('argo_cf_host', 'argo_cf_host', envs);
-      numEnv('argo_cf_pt', 'argo_cf_pt', envs);
+    // Argo 隧道 / CDN / 订阅：未勾选任何 Argo 协议时隧道配置区域是隐藏的，不能把隐藏区域里的旧值带进命令
+    if (argoArr.length) {
+      strEnv('agn', 'agn', envs);
+      strEnv('agk', 'agk', envs);
+      numEnv('argo_pt', 'argo_pt', envs);
+      // argo_cf_host / argo_cf_pt：仅统一模式时收集（分开模式由各协议专属参数；空则回退脚本默认 saas.sin.fan）
+      if (val('argo-mode') !== 'separate') {
+        strEnv('argo_cf_host', 'argo_cf_host', envs);
+        numEnv('argo_cf_pt', 'argo_cf_pt', envs);
+      }
     }
     if (val('subscribe') === 'true') {
       envs.push(['subscribe', 'true']);
@@ -1499,9 +1503,12 @@
     renumberCards();
   }
   function syncArgoMode() {
-    var anyChecked = isChecked('argo-vmess') || isChecked('argo-vless') || isChecked('argo-trojan');
+    var anyChecked = argoAny();
     var modeRow = $id('row-argo-mode');
     if (modeRow) modeRow.style.display = anyChecked ? '' : 'none';
+    // 隧道配置（隧道类型 / 域名 / Token / 映射端口）仅在勾选至少一个 Argo 协议后展开
+    var tunnelCfg = $id('argo-tunnel-config');
+    if (tunnelCfg) tunnelCfg.style.display = anyChecked ? '' : 'none';
     var mode = val('argo-mode') || 'shared';
     var shared = $id('argo-shared');
     var separate = $id('argo-separate');
@@ -1574,7 +1581,13 @@
 
   function checkPortConflict() {
     if (currentTab() !== 'sb') return [];
-    var ids = PORT_SB;
+    // 未勾选任何 Argo 协议时隧道配置隐藏、argo_pt 不会下发，也不参与端口冲突检查
+    var argoActive = val('argo-on') === 'on' && argoAny();
+    if (!argoActive) {
+      var ap = $id('argo_pt');
+      if (ap) { ap.classList.remove('err'); ap.removeAttribute('title'); }
+    }
+    var ids = PORT_SB.filter(function (id) { return id !== 'argo_pt' || argoActive; });
     var groups = {};
     var vals = {};
     ids.forEach(function (id) {
@@ -1611,10 +1624,17 @@
   // 端口范围校验：必须是 1-65535 的整数（numEnv 会把非法值从命令里剔除，这里负责提示）
   function checkPortRange() {
     var ids = currentTab() === 'sb' ? PORT_SB : ['mtpn-port'];
+    var argoActive = currentTab() === 'sb' && val('argo-on') === 'on' && argoAny();
     var bad = [];
     ids.forEach(function (id) {
       var el = $id(id);
       if (!el) return;
+      if (id === 'argo_pt' && !argoActive) {
+        // 隧道配置隐藏时 argo_pt 不下发，隐藏字段里的旧值不提示/不标红
+        el.classList.remove('err');
+        el.removeAttribute('title');
+        return;
+      }
       var v = String(el.value).trim();
       if (!v || isValidPort(v)) {
         // PORT_SB 的红框由 checkPortConflict 统一清除；mtpn-port 不归它管
@@ -2089,7 +2109,8 @@
       }
     });
     var tail = words.filter(function (w) {
-      return w !== 'bash' && w !== 'sh' && w !== 'sudo' && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
+      // 忽略 sudo / env 前缀和 bash / sh 路径（/bin/bash 等），其余才算尾部动作
+      return w !== 'sudo' && w !== 'env' && !/^(?:.*\/)?(?:bash|sh)$/.test(w) && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
     }).join(' ');
     var script = fetchScript;
     if (!script) {
