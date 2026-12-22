@@ -1123,6 +1123,11 @@
     });
     return bad;
   }
+  // 特殊出口 IP：与 sb.sh 的 strip_ip_brackets_all + is_valid_ip_strict 对齐，允许 IPv6 带 []
+  function isValidIpValue(v) {
+    var s = String(v == null ? '' : v).trim().replace(/^\[|\]$/g, '');
+    return isValidIpv4(s) || isValidIpv6(s);
+  }
   // TELEMT_EXPIRE 格式校验：脚本接受 YYYY-MM-DD（当天 23:59:59）或 YYYY-MM-DD HH:MM:SS
   function validExpire(v) {
     var m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(v);
@@ -1380,7 +1385,8 @@
     numEnv('ippz', 'ippz', envs);
     // 系统自动优化：默认开（sb.sh 里 OS_TUNE_ON_INSTALL 缺省为 1），只有显式关掉才下发
     if (val('os-tune-on') === '0') envs.push(['OS_TUNE_ON_INSTALL', '0']);
-    strEnv('out_ip', 'out_ip', envs);
+    var outVal = val('out_ip');
+    if (outVal && isValidIpValue(outVal)) envs.push(['out_ip', qv(outVal)]);
     // 域名替代 IP 显示（direct_host）：
     //   - 开关=启用 且 输入为空 → 不检测、不写入
     //   - 开关=启用 且 输入非空   → 检测域名合法性，合法才写入命令区
@@ -2021,6 +2027,23 @@
     }
     return bad;
   }
+  // 特殊出口 IP 校验：脚本只接受合法 IPv4/IPv6（IPv6 可带 []），非法值会被静默忽略；这里标红并从命令中剔除
+  function checkOutIp() {
+    var bad = [];
+    var el = $id('out_ip');
+    if (!el) return bad;
+    el.classList.remove('err');
+    el.removeAttribute('title');
+    if (currentTab() !== 'sb') return bad;
+    var v = String(el.value).trim();
+    if (!v) return bad;
+    if (!isValidIpValue(v)) {
+      el.classList.add('err');
+      el.setAttribute('title', '特殊出口 IP 只能填 IPv4 或 IPv6 地址');
+      bad.push('特殊出口 IP 不合法（' + v + '）：只能填 IPv4 或 IPv6 地址，已从命令中剔除');
+    }
+    return bad;
+  }
   // 域名替代 IP 显示开关联动：启用才显示域名输入框；未启用则隐藏并清空输入（不写入命令区）
   function syncDirectHost() {
     var on = val('direct-host-on') === 'on';
@@ -2231,7 +2254,7 @@
     var isMgmt = tab === 'sb'
       ? SB_MGMT_TAILS.indexOf(val('sb-tail') || 'rep') >= 0
       : MTPN_MGMT_TAILS.indexOf(val('mtpn-tail') || 'rep') >= 0;
-    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], dhBad = [], sniBad = [], protoSel = [], argoTun = [];
+    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], dhBad = [], sniBad = [], outBad = [], protoSel = [], argoTun = [];
     if (isMgmt) {
       clearFormErrMarks();
     } else {
@@ -2243,12 +2266,13 @@
       wsSni = checkWsCdnSni();
       dhBad = checkDirectHost();
       sniBad = checkDirectSni();
+      outBad = checkOutIp();
       protoSel = checkArgoWsCdnSelection();
       argoTun = checkArgoTunnel();
     }
     var warnList = [];
     if (!isMgmt) {
-      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, dhBad, sniBad, protoSel, argoTun].forEach(function (arr) {
+      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, dhBad, sniBad, outBad, protoSel, argoTun].forEach(function (arr) {
         arr.forEach(function (c) { warnList.push(c); });
       });
     }
@@ -2269,6 +2293,7 @@
       if (wsSni.length) uiError(wsSni.join('；'));
       if (dhBad.length) uiError(dhBad.join('；'));
       if (sniBad.length) uiError(sniBad.join('；'));
+      if (outBad.length) uiError(outBad.join('；'));
       if (protoSel.length) uiError(protoSel.join('；'));
       if (argoTun.length) uiError(argoTun.join('；'));
     }
@@ -2384,7 +2409,16 @@
     });
     function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec)$/.test(w); }
     function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh)$/.test(w); }
-    function isWrapperOpt(w) { return /^-[A-Za-z-]+$/.test(w); }
+    function isWrapperOpt(w) { return /^-[A-Za-z-]+(?:=.*)?$/.test(w); }
+    function wrapperName(w) { return w.replace(/^.*\//, '').toLowerCase(); }
+    function wrapperOptNeedsArg(name, w) {
+      if (w.indexOf('=') >= 0) return false;
+      if (name === 'env') return /^-(?:u|C|S)$/.test(w) || /^--(?:unset|chdir|split-string)$/.test(w);
+      if (name === 'sudo') return /^-(?:u|g|h|p|C|D|r|t|T|U)$/.test(w) || /^--(?:user|group|host|prompt|chdir|role|type|command-timeout|other-user)$/.test(w);
+      if (name === 'exec') return w === '-a' || w === '--a';
+      return false;
+    }
+    function shellOptNeedsArg(w) { return /^[-+][oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
     // 支持 `curl -Ls URL | bash -s -- rep` / `wget -qO- URL | bash -s -- list` 这类管道安装命令：
     // 左侧是下载命令（curl / wget），右侧是 shell（可带 sudo/env 前缀与 -s/-- 等参数）及尾部动作
     var pipeIdx = words.indexOf('|');
@@ -2395,8 +2429,13 @@
       var hasDownloader = left.some(function (w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); });
       var ri = 0;
       while (ri < right.length && isWrapperWord(right[ri])) {
+        var wn = wrapperName(right[ri]);
         ri++;
-        while (ri < right.length && isWrapperOpt(right[ri])) ri++;
+        while (ri < right.length && isWrapperOpt(right[ri])) {
+          var needArg = wrapperOptNeedsArg(wn, right[ri]);
+          ri++;
+          if (needArg && ri < right.length) ri++;
+        }
       }
       if (hasDownloader && ri < right.length && isShellWord(right[ri])) {
         var joinedLeft = left.join(' ');
@@ -2404,7 +2443,11 @@
         fetchToken = joinedLeft;
         fetchScript = detectScript(joinedLeft);
         pipeRest = right.slice(ri + 1);
-        while (pipeRest.length && isWrapperOpt(pipeRest[0])) pipeRest.shift();
+        while (pipeRest.length && isWrapperOpt(pipeRest[0])) {
+          var shellNeedArg = shellOptNeedsArg(pipeRest[0]);
+          pipeRest.shift();
+          if (shellNeedArg && pipeRest.length) pipeRest.shift();
+        }
       }
     }
     var localScriptWord = '';
@@ -2424,12 +2467,22 @@
     var tailParts = [];
     var wrapperOpt = false;
     var shellOpt = false;
+    var wrapper = '';
+    var skipNext = false;
     tailWords.forEach(function (w) {
-      if (isWrapperWord(w)) { wrapperOpt = true; shellOpt = false; return; }
-      if (wrapperOpt && isWrapperOpt(w)) return;
+      if (skipNext) { skipNext = false; return; }
+      if (isWrapperWord(w)) { wrapper = wrapperName(w); wrapperOpt = true; shellOpt = false; return; }
+      if (wrapperOpt && isWrapperOpt(w)) {
+        if (wrapperOptNeedsArg(wrapper, w)) skipNext = true;
+        return;
+      }
       if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; return; }
-      // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过
-      if (shellOpt && isWrapperOpt(w)) return;
+      // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过；
+      // 带参数的选项（-o pipefail / --rcfile FILE）连参数一起跳过
+      if (shellOpt && isWrapperOpt(w)) {
+        if (shellOptNeedsArg(w)) skipNext = true;
+        return;
+      }
       if (/^[;&|]+$/.test(w) || w.indexOf('<(') === 0 || w.indexOf('=') >= 0) {
         wrapperOpt = false;
         shellOpt = false;
@@ -2575,8 +2628,11 @@
       if (dhoEl) { dhoEl.value = dhoOn ? 'on' : ''; n++; }
     }
     if (e.REPORT_FLAG !== undefined && isTrueVal(e.REPORT_FLAG)) put('report-flag', '1');
-    if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', isTrueVal(e.OS_TUNE_ON_INSTALL) ? '' : '0');
-    if (e.OS_TUNE) put('os-tune-on', isTrueVal(e.OS_TUNE) ? '' : '0');
+    if (e.OS_TUNE_ON_INSTALL !== undefined) {
+      if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', isTrueVal(e.OS_TUNE_ON_INSTALL) ? '' : '0');
+    } else if (e.OS_TUNE) {
+      put('os-tune-on', isTrueVal(e.OS_TUNE) ? '' : '0');
+    }
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
     var argoSep = String(e.ARGO_MODE || '').toLowerCase() === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
@@ -2731,7 +2787,9 @@
       if (e.TELEMT_SPEED_DOWN && APPLY_FAIL.indexOf('TELEMT_SPEED_DOWN') < 0) APPLY_FAIL.push('TELEMT_SPEED_DOWN');
       return done();
     }
-    var mode = String(e.INSTALL_MODE || '').toLowerCase() === 'telemt' ? 'telemt' : 'go';
+    // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端
+    var installMode = String(e.INSTALL_MODE || '').trim().toLowerCase();
+    var mode = (installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust') ? 'telemt' : 'go';
     put('mtpn-mode', mode);
     put('mtpn-port', e.PORT);
     put('mtpn-domain', e.DOMAIN);
