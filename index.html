@@ -811,6 +811,7 @@
               </div>
           </div>
         </div>
+        </div>
         <p class="note lines">
           <b>只有 <code>REPORT_FLAG=1</code> 才自动上报</b>
           <span class="li">· 上报地址：填你自己的 sub-merge 域名，必填、无默认值。</span>
@@ -934,6 +935,8 @@
             <option value="restart">restart · 重启服务</option>
             <option value="usage">usage · 本月流量统计</option>
             <option value="usage_total">usage_total · 总流量统计</option>
+            <option value="force_reset">force_reset · 立即重置全部活跃用户月度配额</option>
+            <option value="tg_report">tg_report · 立即推送本月统计到 Telegram</option>
           </select>
         </div>
         <p class="note">del / list / start / stop / restart / usage 等管理动作只生成裸命令。</p>
@@ -1257,7 +1260,8 @@
 
   /* ---------------- 命令生成 ---------------- */
   var SB_MGMT_TAILS = ['del', 'delall', 'list', 'list key', 'ups'];
-  var MTPN_MGMT_TAILS = ['del', 'list', 'start', 'stop', 'restart', 'usage', 'usage_total'];
+  var MTPN_MGMT_TAILS = ['del', 'list', 'start', 'stop', 'restart', 'usage', 'usage_total', 'force_reset', 'tg_report'];
+  var MG_TAILS = ['adduser', 'moduser', 'deluser', 'users', 'getuser'];
 
   // 自由输入类端口（下拉选的 CDN 端口天然合法，不在此列）
   var PORT_KEYS = { hypt: 1, vlrt: 1, tupt: 1, anypt: 1, socks5pt: 1, argo_pt: 1, nginx_pt: 1, PORT: 1 };
@@ -1967,6 +1971,7 @@
   /* ---------------- 反向解析：把外部命令粘贴回来 → 反推回填表单 ---------------- */
   var LAST_GEN = '';
   var APPLY_FAIL = [];
+  var PARSE_ERR = '';
   var NOTE_TIMER = null;
   var NOTE_ERR_UNTIL = 0;
   var NOTE_ERR_MSG = '';
@@ -2064,7 +2069,9 @@
       else if (/sb0*\.sh/.test(raw)) script = 'sb';
     }
     if (!script && keys.length) {
-      script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.INSTALL_MODE || env.SECRET || env.IP_MODE) ? 'mtpnew' : 'sb';
+      script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
+        env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
+        env.TELEMT_DEDICATED_PORT || env.INSTALL_MODE || env.SECRET || env.IP_MODE) ? 'mtpnew' : 'sb';
     }
     // 下载方式也从 bash <(...) 里反推，避免粘贴 wget 命令后又变回 curl
     var dl = '';
@@ -2122,12 +2129,30 @@
     if (os && SCRIPT_NAMES[t]) os.textContent = SCRIPT_NAMES[t];
   }
 
+  function splitList(v) {
+    return String(v == null ? '' : v).split(',').map(function (x) { return x.trim().toLowerCase(); }).filter(function (x) { return !!x; });
+  }
+
   function applySb(p) {
     var e = p.env, n = 0;
+    var KNOWN = {
+      SOCKS5PT: 1, SOCKS5_USERNAME: 1, SOCKS5_PASSWORD: 1, SOCKS5_IPS: 1, SOCKS5_WL_FLAG: 1,
+      DIRECT_HOST: 1, DIRECT_HOST_ON: 1, REPORT_FLAG: 1, REPORT_BASE: 1, REPORT_TOKEN: 1, REPORT_MACHINE: 1, REPORT_EXCLUDE: 1,
+      OS_TUNE_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
+      WS_CDN: 1, WS_CDN_MODE: 1, WS_CDN_CF_HOST: 1, WS_CDN_SNI: 1, WS_CDN_CF_PT: 1,
+      HYPT: 1, VLRT: 1, TUPT: 1, ANYPT: 1, HY_SNI: 1, VL_SNI: 1, TU_SNI: 1, ANY_SNI: 1,
+      UUID: 1, NAME: 1, IPPZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
+    };
+    ['VMESS', 'VLESS', 'TROJAN'].forEach(function (x) {
+      KNOWN['ARGO_' + x + '_CF_HOST'] = 1; KNOWN['ARGO_' + x + '_CF_PT'] = 1;
+      KNOWN['WS_CDN_' + x + '_CF_HOST'] = 1; KNOWN['WS_CDN_' + x + '_SNI'] = 1; KNOWN['WS_CDN_' + x + '_CF_PT'] = 1;
+    });
     function put(id, v) {
       if (v == null || v === '') return;
       var el = $id(id);
       if (!el) { APPLY_FAIL.push(id); return; }
+      // CF 优选端口的「默认 443」在下拉框里是空值：命令里显式写 443 等价于默认，不当作未匹配
+      if (el.tagName === 'SELECT' && /_cf_pt$/.test(id) && String(v) === '443') { el.value = ''; n++; return; }
       el.value = v;
       if (el.tagName === 'SELECT' && el.value !== v) {
         // 下拉框选项里没有这个值：忽略大小写再试一次，仍不行就记下来（例如 ippz=20500 这类环境变量语义已变的值）
@@ -2142,7 +2167,7 @@
     }
     function on(id, val) {
       var el = $id(id);
-      if (!el) return;
+      if (!el) { APPLY_FAIL.push(id); return; }
       el.checked = !!val; n++;
     }
     // 1) 开关先行：sync* 会按开关清空/禁用字段，顺序反了会被吃掉
@@ -2156,7 +2181,7 @@
     else if (e.TUNNEL_TYPE) put('tunnel-type', 'tmp');
 
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
-    var argo = (e.ARGO || '').split(',').filter(function (x) { return !!x; });
+    var argo = splitList(e.ARGO);
     var argoSep = e.ARGO_MODE === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
     if (argo.length || argoSep || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT) {
       put('argo-on', 'on');
@@ -2178,9 +2203,11 @@
       put('argo_' + x + '_cf_pt', e['ARGO_' + U + '_CF_PT']);
     });
 
-    // 3) WS-CDN
-    var ws = (e.WS_CDN || '').split(',').filter(function (x) { return !!x; });
-    var wsSep = e.WS_CDN_MODE === 'separate' || !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VLESS_CF_HOST || e.WS_CDN_VLESS_CF_PT || e.WS_CDN_TROJAN_CF_HOST || e.WS_CDN_TROJAN_CF_PT);
+    // 3) WS-CDN（分开模式只写各协议专属字段，含专属回源域名 SNI，必须一并识别为 separate）
+    var ws = splitList(e.WS_CDN);
+    var wsSep = e.WS_CDN_MODE === 'separate' || !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
+      e.WS_CDN_VLESS_CF_HOST || e.WS_CDN_VLESS_CF_PT || e.WS_CDN_VLESS_SNI ||
+      e.WS_CDN_TROJAN_CF_HOST || e.WS_CDN_TROJAN_CF_PT || e.WS_CDN_TROJAN_SNI);
     if (ws.length || wsSep || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
       put('ws-cdn-on', 'on');
       put('ws-cdn-mode', wsSep ? 'separate' : 'shared');
@@ -2230,24 +2257,34 @@
       if (rmEl) rmEl.setAttribute('data-auto', '0');
     }
     // 命令没有带 REPORT_EXCLUDE 时也要清空旧勾选，否则会把上一次表单的排除项带进重新生成的命令
-    var ex = (e.REPORT_EXCLUDE || '').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
+    var ex = splitList(e.REPORT_EXCLUDE);
     var exMatched = 0;
-    document.querySelectorAll('.report-ex').forEach(function (c) {
-      c.checked = ex.indexOf(c.value) >= 0;
-      if (c.checked) exMatched++;
-    });
-    if (e.REPORT_EXCLUDE) n += exMatched;
+    document.querySelectorAll('.report-ex').forEach(function (c) { c.checked = false; });
     ex.forEach(function (x) {
       var found = false;
-      document.querySelectorAll('.report-ex').forEach(function (c) { if (c.value === x) found = true; });
+      document.querySelectorAll('.report-ex').forEach(function (c) {
+        // 脚本支持前缀写法（vless / trojan 等）：展开成对应的全部具体协议
+        if (c.value === x || c.value.indexOf(x + '-') === 0) {
+          if (!c.checked) { c.checked = true; exMatched++; }
+          found = true;
+        }
+      });
       if (!found) APPLY_FAIL.push('REPORT_EXCLUDE=' + x);
     });
+    if (e.REPORT_EXCLUDE) n += exMatched;
     if (p.tail) put('sb-tail', p.tail);
+    // 命令里有、但界面不认识的变量：明确报未匹配，避免静默丢弃
+    p.keys.forEach(function (k) {
+      var K = String(k).toUpperCase();
+      if (!KNOWN[K] && APPLY_FAIL.indexOf(K) < 0) APPLY_FAIL.push(K);
+    });
     return n;
   }
 
   function applyMtp(p) {
     var e = p.env, n = 0;
+    var KNOWN = { PORT: 1, DOMAIN: 1, IP_MODE: 1, INSTALL_MODE: 1, SECRET: 1, TELEMT_USER: 1, TELEMT_SECRET: 1,
+      TELEMT_QUOTA: 1, TELEMT_EXPIRE: 1, TELEMT_SPEED_UP: 1, TELEMT_SPEED_DOWN: 1, TELEMT_RESET_DAY: 1, TELEMT_DEDICATED_PORT: 1 };
     function put(id, v) {
       if (v == null || v === '') return;
       var el = $id(id);
@@ -2264,8 +2301,14 @@
       }
       n++;
     }
-    var MG = ['adduser', 'moduser', 'deluser', 'users', 'getuser'];
-    if (p.tail && MG.indexOf(p.tail) >= 0) {
+    function done() {
+      p.keys.forEach(function (k) {
+        var K = String(k).toUpperCase();
+        if (!KNOWN[K] && APPLY_FAIL.indexOf(K) < 0) APPLY_FAIL.push(K);
+      });
+      return n;
+    }
+    if (p.tail && MG_TAILS.indexOf(p.tail) >= 0) {
       // Telemt 子账号管理命令：与「安装」是两条独立通道
       var ready = $id('mg-ready');
       if (ready) { ready.checked = true; n++; }
@@ -2276,7 +2319,7 @@
       put('mg-expire', e.TELEMT_EXPIRE);
       put('mg-port', e.TELEMT_DEDICATED_PORT);
       put('mg-secret', e.TELEMT_SECRET);
-      return n;
+      return done();
     }
     var mode = String(e.INSTALL_MODE || '').toLowerCase() === 'telemt' ? 'telemt' : 'go';
     put('mtpn-mode', mode);
@@ -2295,13 +2338,19 @@
       put('mtpn-reset', e.TELEMT_RESET_DAY);
     }
     if (p.tail) put('mtpn-tail', p.tail);
-    return n;
+    return done();
   }
 
   function applyPastedCommand(text) {
+    PARSE_ERR = '';
     var p = parseCmdText(text);
     if (!p || (!p.keys.length && !p.hasFetch)) return false;
     var tab = p.script || 'sb';
+    var validTails = tab === 'sb' ? ['rep', 'ins'].concat(SB_MGMT_TAILS) : ['rep', 'ins'].concat(MTPN_MGMT_TAILS, MG_TAILS);
+    if (p.tail && validTails.indexOf(p.tail) < 0) {
+      PARSE_ERR = '⚠️ 未识别的尾部动作「' + p.tail + '」：无法回填成界面里的设置，当前设置未改动。';
+      return false;
+    }
     APPLY_FAIL = [];
     switchTab(tab);
     resetForm(tab);
@@ -2310,8 +2359,8 @@
     if (p.dl) $id('dl').value = p.dl;
     if (p.lineMode) $id('line-mode').value = p.lineMode;
     regen();
-    var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，该版本下拉框没有这个值）' : '';
-    var isMg = tab === 'mtpnew' && ['adduser', 'moduser', 'deluser', 'users', 'getuser'].indexOf(p.tail) >= 0;
+    var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，界面没有对应选项或字段）' : '';
+    var isMg = tab === 'mtpnew' && MG_TAILS.indexOf(p.tail) >= 0;
     var tailWhere = isMg ? '，子账号命令已生成在 ④ 的框里' : '，下方命令已按回填结果重新生成';
     flashNote('✅ 已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
       (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length);
@@ -2404,7 +2453,7 @@
     ev.preventDefault();
     if (!applyPastedCommand(txt)) {
       $id('cmd').value = LAST_GEN;
-      flashNote('⚠️ 没识别出命令：需要包含 KEY=… 变量或 bash <(curl -Ls …/sb.sh)，当前设置未改动。', true);
+      flashNote(PARSE_ERR || '⚠️ 没识别出命令：需要包含 KEY=… 变量或 bash <(curl -Ls …/sb.sh)，当前设置未改动。', true);
     }
   });
   $id('cmd').addEventListener('focus', function () {
@@ -2417,7 +2466,7 @@
     if (!v || v === LAST_GEN) return;
     if (!applyPastedCommand(v)) {
       $id('cmd').value = LAST_GEN;
-      flashNote('⚠️ 这段内容里没有可识别的 KEY=… 或 bash <(curl …)，已还原成当前设置生成的命令。', true);
+      flashNote(PARSE_ERR || '⚠️ 这段内容里没有可识别的 KEY=… 或 bash <(curl …)，已还原成当前设置生成的命令。', true);
     }
     // 点了「反推回填」按钮会先触发 blur：记录一下，紧接着的 click 不要再去读剪贴板
     BLUR_PARSED_AT = Date.now();
@@ -2427,7 +2476,7 @@
     if (Date.now() - BLUR_PARSED_AT < 700) { BLUR_PARSED_AT = 0; return; }
     var cur = ($id('cmd').value || '').trim();
     if (cur && cur !== LAST_GEN) {
-      if (!applyPastedCommand(cur)) flashNote('⚠️ 框里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)），当前设置未改动。', true);
+      if (!applyPastedCommand(cur)) flashNote(PARSE_ERR || '⚠️ 框里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)），当前设置未改动。', true);
       return;
     }
     // 框里还是当前生成的命令（或为空）→ 试着读剪贴板；1.2 秒没结果就走手动路径，避免点了没反应
@@ -2443,7 +2492,7 @@
         if (done) return;
         done = true; clearTimeout(timer);
         if (!txt || !txt.trim()) { flashNote('剪贴板是空的：先把外部命令复制下来，再点这个按钮。', true); focusCmd(); return; }
-        if (!applyPastedCommand(txt)) flashNote('⚠️ 剪贴板里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)）。', true);
+        if (!applyPastedCommand(txt)) flashNote(PARSE_ERR || '⚠️ 剪贴板里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)）。', true);
       }).catch(function () {
         if (done) return;
         done = true; clearTimeout(timer);
@@ -2556,11 +2605,11 @@
 
   renderCmdList('sb-cmds', SB_CMDS);
   renderMtpnCmds();
-  // MTProxy 新版：打开时端口 / 通信密钥 默认给随机值
-  if (!$id('mtpn-port').value) $id('mtpn-port').value = String(randPort());
-  if (!$id('mtpn-secret').value) $id('mtpn-secret').value = genHex32();
   initCardNums();
   captureDefaults();
+  // MTProxy 新版：打开时端口 / 通信密钥 默认给随机值（仅首次展示；粘贴回填时按命令内容，不额外补随机值）
+  if (!$id('mtpn-port').value) $id('mtpn-port').value = String(randPort());
+  if (!$id('mtpn-secret').value) $id('mtpn-secret').value = genHex32();
   syncArgoPort(); syncNginx(); syncWl(); syncMtpnMode(); syncWsCdn(); syncReport();
   regen();
 })();
