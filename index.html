@@ -123,7 +123,7 @@
 
     /* ---------- grid & cards ---------- */
     .grid { display: grid; grid-template-columns: 1.05fr 1fr; gap: 20px; }
-    .grid + .grid { margin-top: 20px; }
+    .grid + .grid, .tabpane + .grid { margin-top: 20px; }
     @media (max-width: 1100px) {
       .grid { grid-template-columns: 1fr; }
     }
@@ -1612,10 +1612,13 @@
           return mgPortErr('专属端口（' + mgPort + '）不是合法端口：必须是 1-65535 的整数' +
             (c === 'moduser' ? '，或 0 恢复共享端口' : ''));
         }
-        // 专属端口不能和 MTProxy 监听端口相同，否则服务端会端口冲突（PORT 留空时脚本默认 443）
-        var mainPort = val('mtpn-port') || '443';
-        if (mgPort !== '0' && isValidPort(mainPort) && +mgPort === +mainPort) {
-          return mgPortErr('专属端口（' + mgPort + '）与 MTProxy 监听端口（' + mainPort + '）相同：请改用其他端口');
+        // 专属端口不能和 MTProxy 监听端口相同，否则服务端会端口冲突（PORT 留空或非法时脚本默认 443）
+        var mainPortRaw = val('mtpn-port');
+        var mainPort = isValidPort(mainPortRaw) ? mainPortRaw : '443';
+        if (mgPort !== '0' && +mgPort === +mainPort) {
+          return mgPortErr('专属端口（' + mgPort + '）与 MTProxy 监听端口（' + mainPort + '）相同' +
+            (mainPortRaw && !isValidPort(mainPortRaw) ? '（当前监听端口无效，脚本将使用默认 443）' : '') +
+            '：请改用其他端口');
         }
         envs.push(['TELEMT_DEDICATED_PORT', mgPort]);
       }
@@ -1763,10 +1766,15 @@
       var el = $id(id);
       var v = el ? String(el.value).trim() : '';
       vals[id] = v;
-      var eff = v;
-      if (!eff) {
-        if (id === 'argo_pt' && argoActive) eff = ARGO_DEFAULT_PORT;
-        else if (id === 'nginx_pt' && subscribeOn) eff = NGINX_DEFAULT_PORT;
+      var eff = '';
+      if (v && isValidPort(v)) {
+        eff = v;
+      } else if (id === 'argo_pt' && argoActive) {
+        // 非法值会被 numEnv 剔除，脚本回退到默认 8001
+        eff = ARGO_DEFAULT_PORT;
+      } else if (id === 'nginx_pt' && subscribeOn) {
+        // 非法值会被 numEnv 剔除，脚本回退到默认 8080
+        eff = NGINX_DEFAULT_PORT;
       }
       effs[id] = eff;
       if (eff) (groups[eff] = groups[eff] || []).push(id);
@@ -1781,8 +1789,11 @@
         el.classList.add('err');
         var others = groups[eff].filter(function (x) { return x !== id; })
                                 .map(function (x) { return PORT_LABELS[x] || x; }).join('、');
+        var fallbackNote = '';
+        if (!v) fallbackNote = '（留空将使用默认 ' + eff + '）';
+        else if (!isValidPort(v)) fallbackNote = '（无效值已剔除，将使用默认 ' + eff + '）';
         el.setAttribute('title', '端口冲突：' + (PORT_LABELS[id] || id) + ' 与 ' + others +
-          ' 使用了同一个端口 ' + eff + (!v ? '（留空将使用默认 ' + eff + '）' : ''));
+          ' 使用了同一个端口 ' + eff + fallbackNote);
       } else if (!v || isValidPort(v)) {
         // 只有端口本身合法时才清红：非法端口的标红由 checkPortRange 负责
         el.classList.remove('err');
@@ -1792,9 +1803,11 @@
     var msgs = [];
     Object.keys(groups).forEach(function (v) {
       if (groups[v].length > 1) {
-        var hasDefault = groups[v].some(function (id) { return !vals[id]; });
+        var usesDefault = groups[v].some(function (id) {
+          return (id === 'argo_pt' || id === 'nginx_pt') && !isValidPort(vals[id]);
+        });
         msgs.push('端口 ' + v + ' 冲突：' + groups[v].map(function (x) { return PORT_LABELS[x] || x; }).join('、') +
-          ' 使用了同一个端口' + (hasDefault ? '（留空项将使用脚本默认端口）' : ''));
+          ' 使用了同一个端口' + (usesDefault ? '（留空或无效项将使用脚本默认端口）' : ''));
       }
     });
     return msgs;
@@ -2076,6 +2089,16 @@
       ? '固定隧道：请填写上方「Argo 固定隧道域名」与「Argo 隧道 Token」；自有 CF Tunnel 可在 <a href="https://fscarmen.cloudflare.now.cc" target="_blank" rel="noopener">fscarmen CF Json 生成网</a> 获取 JSON Token（仅选了 Argo 协议才需要）。'
       : '临时隧道：Cloudflare 自动分配随机域名（如 xxx.trycloudflare.com），无需配置域名/Token，服务重启域名会变，适合临时测试。<br><span class="warn-org">⚠️ 临时隧道在 VPS 重启后，订阅地址和 Argo 节点会发生改变。</span>';
   }
+  function syncMtpnDomainPick() {
+    var sel = document.querySelector('select.pick-mtpn-domain[data-target="mtpn-domain"]');
+    var inp = $id('mtpn-domain');
+    if (!sel || !inp) return;
+    var v = String(inp.value || '').trim();
+    if (sel.value === v) return;
+    var idx = 0;
+    [].forEach.call(sel.options, function (o, i) { if (o.value === v) idx = i; });
+    sel.selectedIndex = idx;
+  }
   function syncMtpnMode() {
     var mode = val('mtpn-mode');
     var isTelemt = mode === 'telemt';
@@ -2239,6 +2262,7 @@
   function regen() {
     UI_ERRORS = [];
     syncMgFields();
+    syncMtpnDomainPick();
     syncSniByPort();
     // Argo / 订阅的显隐也必须在程序化回填（粘贴命令）后刷新，而不只在 change 事件里刷新
     syncArgoPort();
@@ -2281,7 +2305,8 @@
     // 隐藏标签页不生成/校验 mg 输出：否则 MTP 专属字段的错误会漏到 sb 标签页的横幅里
     if (tab === 'mtpnew') {
       var mo = $id('mg-out');
-      mo.value = withWarn(buildMg(), warnList);
+      // 主命令的端口等警告不适用于子账号管理命令，避免把无关警告拼进 ④ 的命令里
+      mo.value = buildMg();
       autoGrow(mo);
     }
     if (!isMgmt) {
@@ -2330,7 +2355,7 @@
       c = src.charAt(i);
       if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\\') { i++; continue; }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
-      if (c === ';' || c === '&' || c === '|') {
+      if (c === ';' || c === '|' || (c === '&' && src.charAt(i + 1) !== '>')) {
         start = i;
         while (i < n && src.charAt(i) === c) i++;
         out.push(src.slice(start, i));
@@ -2377,7 +2402,17 @@
         continue;
       }
       w = '';
-      while (i < n && !/[\s;|&]/.test(src.charAt(i))) { w += src.charAt(i); i++; }
+      while (i < n) {
+        c = src.charAt(i);
+        if (/\s/.test(c) || c === ';' || c === '|') break;
+        if (c === '&') {
+          // 2>&1 / >&2 / <&0 / &>file 里的 & 属于重定向操作符，不是控制符
+          var prev = w.charAt(w.length - 1);
+          var next = src.charAt(i + 1);
+          if (!((w === '' && next === '>') || prev === '>' || prev === '<')) break;
+        }
+        w += c; i++;
+      }
       out.push(w);
     }
     return out;
@@ -2410,6 +2445,8 @@
     function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec)$/.test(w); }
     function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh)$/.test(w); }
     function isWrapperOpt(w) { return /^-[A-Za-z-]+(?:=.*)?$/.test(w); }
+    // shell 自身选项既可能是 -x/-o，也可能是 +x/+o（如 bash +o pipefail）
+    function isShellOpt(w) { return /^[+-][A-Za-z-]+(?:=.*)?$/.test(w); }
     function wrapperName(w) { return w.replace(/^.*\//, '').toLowerCase(); }
     function wrapperOptNeedsArg(name, w) {
       if (w.indexOf('=') >= 0) return false;
@@ -2418,35 +2455,74 @@
       if (name === 'exec') return w === '-a' || w === '--a';
       return false;
     }
-    function shellOptNeedsArg(w) { return /^[-+][oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
-    // 支持 `curl -Ls URL | bash -s -- rep` / `wget -qO- URL | bash -s -- list` 这类管道安装命令：
-    // 左侧是下载命令（curl / wget），右侧是 shell（可带 sudo/env 前缀与 -s/-- 等参数）及尾部动作
-    var pipeIdx = words.indexOf('|');
-    var pipeRest = null;
-    if (pipeIdx > 0) {
-      var left = words.slice(0, pipeIdx);
-      var right = words.slice(pipeIdx + 1);
-      var hasDownloader = left.some(function (w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); });
-      var ri = 0;
-      while (ri < right.length && isWrapperWord(right[ri])) {
-        var wn = wrapperName(right[ri]);
-        ri++;
-        while (ri < right.length && isWrapperOpt(right[ri])) {
-          var needArg = wrapperOptNeedsArg(wn, right[ri]);
-          ri++;
-          if (needArg && ri < right.length) ri++;
+    function shellOptNeedsArg(w) { return /^[-+][A-Za-z]*[oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
+    function isDownloaderWord(w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); }
+    function segHasDownloader(seg) {
+      var i = 0;
+      while (i < seg.length && isWrapperWord(seg[i])) {
+        var wn = wrapperName(seg[i]);
+        i++;
+        while (i < seg.length && isWrapperOpt(seg[i])) {
+          var needArg = wrapperOptNeedsArg(wn, seg[i]);
+          i++;
+          if (needArg && i < seg.length) i++;
         }
       }
-      if (hasDownloader && ri < right.length && isShellWord(right[ri])) {
-        var joinedLeft = left.join(' ');
-        hasFetchToken = true;
-        fetchToken = joinedLeft;
-        fetchScript = detectScript(joinedLeft);
-        pipeRest = right.slice(ri + 1);
-        while (pipeRest.length && isWrapperOpt(pipeRest[0])) {
-          var shellNeedArg = shellOptNeedsArg(pipeRest[0]);
-          pipeRest.shift();
-          if (shellNeedArg && pipeRest.length) pipeRest.shift();
+      return i < seg.length && isDownloaderWord(seg[i]);
+    }
+    // 同一段里可能用 ; / && 接了别的命令（如 cd /tmp; curl URL | bash），只看最后一个命令
+    function lastCommand(seg) {
+      var start = 0;
+      for (var k = 0; k < seg.length; k++) {
+        if (/^[;&|]+$/.test(seg[k])) start = k + 1;
+      }
+      return seg.slice(start);
+    }
+    // 重定向操作符（2>/dev/null、>/dev/null 2>&1、&>file 等）不是尾部动作
+    function isRedirWord(w) {
+      if (!w || w.indexOf('<(') === 0) return false;
+      return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)(?:.*)$/.test(w);
+    }
+    function redirNeedsArg(w) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(w); }
+    // 支持任意管道写法（curl -Ls URL | tee /tmp/sb.sh | bash -s -- rep）：
+    // 按 | 分段，找 shell 段，要求它前面某段是 curl/wget 下载命令
+    var segs = [[]];
+    words.forEach(function (w) {
+      if (w === '|') segs.push([]);
+      else segs[segs.length - 1].push(w);
+    });
+    var pipeRest = null;
+    if (segs.length > 1) {
+      for (var si = 1; si < segs.length && pipeRest === null; si++) {
+        var before = segs.slice(0, si);
+        if (!before.some(function (s) { return segHasDownloader(lastCommand(s)); })) continue;
+        var seg = segs[si];
+        var ri = 0;
+        while (ri < seg.length && isWrapperWord(seg[ri])) {
+          var wn = wrapperName(seg[ri]);
+          ri++;
+          while (ri < seg.length && isWrapperOpt(seg[ri])) {
+            var needArg = wrapperOptNeedsArg(wn, seg[ri]);
+            ri++;
+            if (needArg && ri < seg.length) ri++;
+          }
+        }
+        if (ri < seg.length && isShellWord(seg[ri])) {
+          var joinedLeft = before.map(function (s) { return s.join(' '); }).join(' | ');
+          var fetchCmd = '';
+          before.forEach(function (s) {
+            var lc = lastCommand(s);
+            if (segHasDownloader(lc)) fetchCmd = lc.join(' ');
+          });
+          hasFetchToken = true;
+          fetchToken = fetchCmd || joinedLeft;
+          fetchScript = detectScript(fetchCmd || joinedLeft);
+          pipeRest = seg.slice(ri + 1);
+          while (pipeRest.length && isShellOpt(pipeRest[0])) {
+            var shellNeedArg = shellOptNeedsArg(pipeRest[0]);
+            pipeRest.shift();
+            if (shellNeedArg && pipeRest.length) pipeRest.shift();
+          }
         }
       }
     }
@@ -2460,30 +2536,48 @@
       }
     }
     var tailWords = pipeRest !== null ? pipeRest : words;
-    if (localScriptWord) {
-      // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作
-      tailWords = tailWords.filter(function (w) { return w !== localScriptWord; });
-    }
     var tailParts = [];
     var wrapperOpt = false;
-    var shellOpt = false;
+    // 管道写法里 shell 及其前面的选项已在上面解析，剩余 token 默认处于 shell 之后
+    var shellOpt = pipeRest !== null;
     var wrapper = '';
     var skipNext = false;
+    var sawInvocation = pipeRest !== null;
+    var done = false;
     tailWords.forEach(function (w) {
+      if (done) return;
       if (skipNext) { skipNext = false; return; }
       if (isWrapperWord(w)) { wrapper = wrapperName(w); wrapperOpt = true; shellOpt = false; return; }
       if (wrapperOpt && isWrapperOpt(w)) {
         if (wrapperOptNeedsArg(wrapper, w)) skipNext = true;
         return;
       }
-      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; return; }
+      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; sawInvocation = true; return; }
+      // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作
+      if (localScriptWord && w === localScriptWord) { wrapperOpt = false; shellOpt = false; sawInvocation = true; return; }
       // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过；
-      // 带参数的选项（-o pipefail / --rcfile FILE）连参数一起跳过
-      if (shellOpt && isWrapperOpt(w)) {
+      // 带参数的选项（-o pipefail / +o pipefail / --rcfile FILE）连参数一起跳过
+      if (shellOpt && isShellOpt(w)) {
         if (shellOptNeedsArg(w)) skipNext = true;
         return;
       }
-      if (/^[;&|]+$/.test(w) || w.indexOf('<(') === 0 || w.indexOf('=') >= 0) {
+      // 重定向（2>/dev/null、>/dev/null 2>&1 等）不属于尾部动作，跳过操作符及其目标
+      if (isRedirWord(w)) {
+        if (redirNeedsArg(w)) skipNext = true;
+        return;
+      }
+      if (/^[;&|]+$/.test(w)) {
+        // 已经定位到脚本调用：后面的其他命令不再属于尾部动作
+        if (sawInvocation) { done = true; return; }
+        // 脚本调用之前的其他命令（如 cd /tmp && bash ...）：清掉前缀，继续找真正的调用
+        tailParts = [];
+        wrapperOpt = false;
+        shellOpt = false;
+        return;
+      }
+      // 进程替换 <(curl ...) 是 bash 的参数，不能打断 shell 选项的识别（如 bash <(...) -s -- rep）
+      if (w.indexOf('<(') === 0) return;
+      if (w.indexOf('=') >= 0) {
         wrapperOpt = false;
         shellOpt = false;
         return;
@@ -3074,7 +3168,6 @@
     } else {
       $id('mtpn-domain').value = mtpnDomainSel.value;
     }
-    mtpnDomainSel.selectedIndex = 0;
     regen();
   });
 
