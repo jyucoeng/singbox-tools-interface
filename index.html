@@ -313,7 +313,7 @@
     /* ---------- output ---------- */
     .out-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
     .out-tools label { font-size: 14px; color: var(--sub); display: flex; align-items: center; gap: 6px; }
-    .out-tools select { width: auto; padding: 7px 10px; }
+    .out-tools select { width: auto; padding: 7px 30px 7px 10px; }
     #cmd {
       min-height: 150px; resize: vertical; white-space: pre;
       font-size: 13.5px; line-height: 1.55;
@@ -322,6 +322,7 @@
 
     footer { margin-top: 26px; text-align: center; font-size: 13px; color: var(--sub); line-height: 1.8; }
     .ok-msg { color: var(--ok) !important; }
+    .err-msg { color: var(--err) !important; }
 
     /* ---------- 手机适配（≤700px）----------
        只调字号、边距和换行，不动任何布局结构：桌面端表现完全不变。
@@ -357,7 +358,7 @@
       /* 输出区：两个下拉各占一行，下拉框右边缘对齐（原来 width:auto 一长一短） */
       .out-tools { gap: 8px; }
       .out-tools label { flex: 1 1 100%; }
-      .out-tools select { flex: 1; min-width: 0; width: auto; }
+      .out-tools select { flex: 1; min-width: 0; width: auto; padding: 10px 38px 10px 12px; }
 
       /* 生成的命令：white-space:pre 在窄屏只能横向滚动，长命令看不全；
          改成 pre-wrap 让它按屏宽折行。复制取的仍是 value，不受显示影响。 */
@@ -728,7 +729,7 @@
           <label>执行动作</label>
           <select id="sb-tail">
             <option value="rep">rep · 覆盖安装（默认）</option>
-            <option value="ins">ins · 全新安装</option>
+            <option value="ins">ins · 安装（不清理旧配置）</option>
             <option value="del">del · 卸载（保留二进制）</option>
             <option value="delall">delall · 全部卸载并清理</option>
             <option value="list">list · 查看节点</option>
@@ -905,7 +906,7 @@
           </div>
           <div class="row">
             <label>到期时间 <span class="pill">TELEMT_EXPIRE</span></label>
-            <input type="text" id="mtpn-expire" placeholder="如 2099-12-01 23:59:59，留空永久">
+            <input type="text" id="mtpn-expire" placeholder="如 2099-12-01 或 2099-12-01 23:59:59，留空永久">
           </div>
           <div class="row">
             <label>上行限速 MB/s <span class="pill">TELEMT_SPEED_UP</span></label>
@@ -972,7 +973,7 @@
           </div>
           <div class="row" id="row-mg-expire">
             <label>到期时间 <span class="pill">TELEMT_EXPIRE</span></label>
-            <input type="text" id="mg-expire" placeholder="如 2099-12-01 23:59:59；moduser：0 表示恢复永久">
+            <input type="text" id="mg-expire" placeholder="如 2099-12-01 或 2099-12-01 23:59:59；moduser：0 表示恢复永久">
           </div>
           <div class="row" id="row-mg-port">
             <label>专属端口 <span class="pill">TELEMT_DEDICATED_PORT</span></label>
@@ -1061,27 +1062,40 @@
 
   /* ---------------- helpers ---------------- */
   function isNum(v) { return /^-?\d+(\.\d+)?$/.test(v); }
-  // TELEMT_EXPIRE 格式校验：YYYY-MM-DD HH:MM:SS（如 2099-12-01 23:59:59）
+  // 脚本侧 is_true() 的同一口径：true / 1 / yes / on 都算开启
+  function isTrueVal(v) { return /^(?:true|1|yes|on)$/i.test(String(v == null ? '' : v).trim()); }
+  function isValidHex32(v) { return /^[0-9a-fA-F]{32}$/.test(v); }
+  // 与 mtp-new.sh 的用户名校验一致：仅允许字母、数字、下划线、中划线
+  function isValidTelemtUser(v) { return /^[A-Za-z0-9_-]+$/.test(v); }
+  // TELEMT_EXPIRE 格式校验：脚本接受 YYYY-MM-DD（当天 23:59:59）或 YYYY-MM-DD HH:MM:SS
   function validExpire(v) {
-    var m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(v);
+    var m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(v);
     if (!m) return false;
-    var mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], s = +m[6];
+    var mo = +m[2], d = +m[3];
     if (mo < 1 || mo > 12 || d < 1 || d > new Date(+m[1], mo, 0).getDate()) return false;
+    if (m[4] === undefined) return true;
+    var h = +m[4], mi = +m[5], s = m[6] === undefined ? 0 : +m[6];
     return h < 24 && mi < 60 && s < 60;
   }
-  // 到期时间非法时：输入框标红 + 命令框输出错误注释（以 # 开头，误复制到终端也只是注释）
-  var UI_ERRORS = [];
-  function uiError(msg) { UI_ERRORS.push(msg); }
-  var EXPIRE_ERR_MSG = '到期时间（TELEMT_EXPIRE）格式错误：应为 YYYY-MM-DD HH:MM:SS，如 2099-12-01 23:59:59';
-  function expireErr(id) {
+  // 字段错误统一入口：输入框标红 + 顶部横幅记录；返回可直接放进命令框的注释
+  function fieldErr(id, msg) {
     var el = $id(id);
     if (el) {
       el.classList.add('err');
-      el.setAttribute('title', EXPIRE_ERR_MSG);
+      el.setAttribute('title', msg);
     }
-    uiError(EXPIRE_ERR_MSG);
-    return '# ⚠️ ' + EXPIRE_ERR_MSG;
+    uiError(msg);
+    return '# ⚠️ ' + msg;
   }
+  function fieldClear(id) {
+    var el = $id(id);
+    if (el) { el.classList.remove('err'); el.removeAttribute('title'); }
+  }
+  // 到期时间非法时：输入框标红 + 命令框输出错误注释（以 # 开头，误复制到终端也只是注释）
+  var UI_ERRORS = [];
+  function uiError(msg) { if (UI_ERRORS.indexOf(msg) < 0) UI_ERRORS.push(msg); }
+  var EXPIRE_ERR_MSG = '到期时间（TELEMT_EXPIRE）格式错误：应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS，如 2099-12-01 或 2099-12-01 23:59:59';
+  function expireErr(id) { return fieldErr(id, EXPIRE_ERR_MSG); }
   // 顶部共享错误横幅（端口冲突、格式错误等），两个 Tab 共用
   function setGlobalErr(msgs) {
     var el = $id('err-global');
@@ -1099,10 +1113,7 @@
       el.style.display = 'none';
     }
   }
-  function expireClear(id) {
-    var e = $id(id);
-    if (e) { e.classList.remove('err'); e.removeAttribute('title'); }
-  }
+  function expireClear(id) { fieldClear(id); }
   // sb.sh 要求字符串值用英文单引号包裹；数字裸写
   function qv(v) {
     if (v === '') return "''";
@@ -1228,7 +1239,7 @@
     ['sb logs', '打开日志菜单'],
     ['sb log_sb 100', '查看 Sing-box 运行日志（最近100行）'],
     ['sb log_argo 100', '查看 Argo 隧道日志（最近100行）'],
-    ['sb log_ins 100', '查看脚本安装日志（最近100行）'],
+    ['sb log_ins', '查看最近一次安装日志（全文）'],
     ['sb log_stop', '查看服务停止原因日志']
   ];
 
@@ -1370,6 +1381,9 @@
     if (val('socks5-wl') === 'on') {
       envs.push(['socks5_wl_flag', 'true']);
       strEnv('socks5_ips', 'socks5-ips', envs);
+    } else if (val('socks5-on') === 'on') {
+      // 显式 false：覆盖安装/原地 ins 时关掉服务器上之前开启的白名单（不传时脚本会沿用旧文件）
+      envs.push(['socks5_wl_flag', 'false']);
     }
     // Argo 隧道 / CDN / 订阅：未勾选任何 Argo 协议时隧道配置区域是隐藏的，不能把隐藏区域里的旧值带进命令
     if (argoArr.length) {
@@ -1404,6 +1418,9 @@
 
   function buildMtpNew() {
     expireClear('mtpn-expire');
+    fieldClear('mtpn-secret');
+    fieldClear('mtpn-user');
+    fieldClear('mtpn-quota');
     var mode = val('mtpn-mode');
     var tail = val('mtpn-tail') || 'rep';
     if (MTPN_MGMT_TAILS.indexOf(tail) >= 0) return wrapCmd([], URLS.mtpnew, tail);
@@ -1411,13 +1428,26 @@
     numEnv('PORT', 'mtpn-port', envs);
     strEnv('DOMAIN', 'mtpn-domain', envs);
     strEnv('IP_MODE', 'mtpn-ipmode', envs);
+    // mtp-new.sh 的 Go 版与 Telemt 版安装都读取 SECRET（只有 Telemt 子账号管理命令用 TELEMT_SECRET）
+    var secret = val('mtpn-secret');
+    if (secret && !isValidHex32(secret)) {
+      return fieldErr('mtpn-secret', '通信密钥（SECRET）格式错误：应为 32 位十六进制字符（a-f / 0-9）');
+    }
     if (mode === 'go') {
       strEnv('SECRET', 'mtpn-secret', envs);
     } else {
+      var tUser = val('mtpn-user');
+      if (tUser && !isValidTelemtUser(tUser)) {
+        return fieldErr('mtpn-user', 'Telemt 用户名不合法：只能包含字母、数字、下划线或中划线');
+      }
+      var tQuota = val('mtpn-quota');
+      if (tQuota && !/^\d+(\.\d+)?$/.test(tQuota)) {
+        return fieldErr('mtpn-quota', '月度流量配额（TELEMT_QUOTA）必须是数字（GB）');
+      }
       if (val('mtpn-expire') && !validExpire(val('mtpn-expire'))) return expireErr('mtpn-expire');
       envs.push(['INSTALL_MODE', "'telemt'"]);
       strEnv('TELEMT_USER', 'mtpn-user', envs);
-      strEnv('TELEMT_SECRET', 'mtpn-secret', envs);
+      strEnv('SECRET', 'mtpn-secret', envs);
       strEnv('TELEMT_QUOTA', 'mtpn-quota', envs);
       strEnv('TELEMT_EXPIRE', 'mtpn-expire', envs);
       strEnv('TELEMT_SPEED_UP', 'mtpn-sup', envs);
@@ -1428,19 +1458,8 @@
   }
 
   /* ---------------- Telemt 用户管理 ---------------- */
-  function mgFieldClear(id) {
-    var el = $id(id);
-    if (el) { el.classList.remove('err'); el.removeAttribute('title'); }
-  }
-  function mgFieldErr(id, msg) {
-    var el = $id(id);
-    if (el) {
-      el.classList.add('err');
-      el.setAttribute('title', msg);
-    }
-    uiError(msg);
-    return '# ⚠️ ' + msg;
-  }
+  function mgFieldClear(id) { fieldClear(id); }
+  function mgFieldErr(id, msg) { return fieldErr(id, msg); }
   function mgPortClear() { mgFieldClear('mg-port'); }
   function mgPortErr(msg) { return mgFieldErr('mg-port', msg); }
   function buildMg() {
@@ -1450,6 +1469,8 @@
     expireClear('mg-expire');
     mgPortClear();
     mgFieldClear('mg-user');
+    mgFieldClear('mg-quota');
+    mgFieldClear('mg-secret');
     var mode = val('mtpn-mode');
     var ready = $id('mg-ready') && $id('mg-ready').checked;
     if (mode !== 'telemt' || !ready) return '';
@@ -1460,6 +1481,7 @@
     var user = val('mg-user');
     if (c === 'users') return 'bash <(' + fetcher + ') users';
     if (!user) return mgFieldErr('mg-user', '请先填写「子账号（TELEMT_USER）」');
+    if (!isValidTelemtUser(user)) return mgFieldErr('mg-user', 'Telemt 用户名不合法：只能包含字母、数字、下划线或中划线');
     var envs = [['TELEMT_USER', qv(user)]];
     if (c === 'adduser' || c === 'moduser') {
       var mgExp = val('mg-expire');
@@ -1476,12 +1498,24 @@
           return mgPortErr('专属端口（' + mgPort + '）不是合法端口：必须是 1-65535 的整数' +
             (c === 'moduser' ? '，或 0 恢复共享端口' : ''));
         }
-        // 专属端口不能和 MTProxy 监听端口相同，否则服务端会端口冲突
-        var mainPort = val('mtpn-port');
+        // 专属端口不能和 MTProxy 监听端口相同，否则服务端会端口冲突（PORT 留空时脚本默认 443）
+        var mainPort = val('mtpn-port') || '443';
         if (mgPort !== '0' && isValidPort(mainPort) && +mgPort === +mainPort) {
           return mgPortErr('专属端口（' + mgPort + '）与 MTProxy 监听端口（' + mainPort + '）相同：请改用其他端口');
         }
         envs.push(['TELEMT_DEDICATED_PORT', mgPort]);
+      }
+      var mgQuota = val('mg-quota');
+      if (mgQuota && !/^\d+(\.\d+)?$/.test(mgQuota)) {
+        return mgFieldErr('mg-quota', '配额（TELEMT_QUOTA）必须是数字（GB）');
+      }
+      var mgSec = val('mg-secret');
+      if (mgSec && !isValidHex32(mgSec)) {
+        return mgFieldErr('mg-secret', '通信密钥（TELEMT_SECRET）格式错误：应为 32 位十六进制字符（a-f / 0-9）');
+      }
+      // moduser 必须至少修改一项，否则脚本直接报「未提供任何要修改的字段」
+      if (c === 'moduser' && !mgExp && !mgPort && !mgQuota && !mgSec) {
+        return mgFieldErr('mg-user', 'moduser 至少需要填写一项要修改的字段（配额 / 到期 / 专属端口 / 通信密钥）');
       }
       strEnv2('TELEMT_QUOTA', 'mg-quota', envs);
       strEnv2('TELEMT_EXPIRE', 'mg-expire', envs);
@@ -1594,6 +1628,10 @@
     nginx_pt: 'Nginx 订阅端口'
   };
 
+  // 脚本默认端口：留空时 argo_pt=8001、nginx_pt=8080，冲突检查要按生效值比较
+  var ARGO_DEFAULT_PORT = '8001';
+  var NGINX_DEFAULT_PORT = '8080';
+
   function checkPortConflict() {
     if (currentTab() !== 'sb') return [];
     // 未勾选任何 Argo 协议时隧道配置隐藏、argo_pt 不会下发，也不参与端口冲突检查
@@ -1602,25 +1640,35 @@
       var ap = $id('argo_pt');
       if (ap) { ap.classList.remove('err'); ap.removeAttribute('title'); }
     }
+    var subscribeOn = val('subscribe') === 'true';
     var ids = PORT_SB.filter(function (id) { return id !== 'argo_pt' || argoActive; });
     var groups = {};
     var vals = {};
+    var effs = {};
     ids.forEach(function (id) {
       var el = $id(id);
       var v = el ? String(el.value).trim() : '';
       vals[id] = v;
-      if (v) (groups[v] = groups[v] || []).push(id);
+      var eff = v;
+      if (!eff) {
+        if (id === 'argo_pt' && argoActive) eff = ARGO_DEFAULT_PORT;
+        else if (id === 'nginx_pt' && subscribeOn) eff = NGINX_DEFAULT_PORT;
+      }
+      effs[id] = eff;
+      if (eff) (groups[eff] = groups[eff] || []).push(id);
     });
     ids.forEach(function (id) {
       var el = $id(id);
       if (!el) return;
       var v = vals[id];
-      var conflicted = v && groups[v] && groups[v].length > 1;
+      var eff = effs[id];
+      var conflicted = eff && groups[eff] && groups[eff].length > 1;
       if (conflicted) {
         el.classList.add('err');
-        var others = groups[v].filter(function (x) { return x !== id; })
-                             .map(function (x) { return PORT_LABELS[x] || x; }).join('、');
-        el.setAttribute('title', '端口冲突：' + (PORT_LABELS[id] || id) + ' 与 ' + others + ' 使用了同一个端口 ' + v);
+        var others = groups[eff].filter(function (x) { return x !== id; })
+                                .map(function (x) { return PORT_LABELS[x] || x; }).join('、');
+        el.setAttribute('title', '端口冲突：' + (PORT_LABELS[id] || id) + ' 与 ' + others +
+          ' 使用了同一个端口 ' + eff + (!v ? '（留空将使用默认 ' + eff + '）' : ''));
       } else if (!v || isValidPort(v)) {
         // 只有端口本身合法时才清红：非法端口的标红由 checkPortRange 负责
         el.classList.remove('err');
@@ -1630,7 +1678,9 @@
     var msgs = [];
     Object.keys(groups).forEach(function (v) {
       if (groups[v].length > 1) {
-        msgs.push('端口 ' + v + ' 冲突：' + groups[v].map(function (x) { return PORT_LABELS[x] || x; }).join('、') + ' 使用了同一个端口');
+        var hasDefault = groups[v].some(function (id) { return !vals[id]; });
+        msgs.push('端口 ' + v + ' 冲突：' + groups[v].map(function (x) { return PORT_LABELS[x] || x; }).join('、') +
+          ' 使用了同一个端口' + (hasDefault ? '（留空项将使用脚本默认端口）' : ''));
       }
     });
     return msgs;
@@ -1671,14 +1721,14 @@
     var v = val('nginx_pt');
     if (val('subscribe') === 'true' && !v) {
       el.classList.add('err');
-      el.setAttribute('title', '已开启订阅：建议填写端口（留空脚本将使用默认 8080）');
+      // 端口冲突的标题优先保留（例如 argo_pt=8080 与默认 8080 冲突）
+      if ((el.getAttribute('title') || '').indexOf('端口冲突') !== 0) {
+        el.setAttribute('title', '已开启订阅：建议填写端口（留空脚本将使用默认 8080）');
+      }
       return ['已开启订阅但 Nginx 订阅端口为空：脚本将使用默认 8080'];
     }
-    // 端口非空但非法时，红框/标题由 checkPortRange 负责，不能在这里清掉
-    if (!v || isValidPort(v)) {
-      el.classList.remove('err');
-      el.removeAttribute('title');
-    }
+    // 不再清红：合法/空值由 checkPortConflict 统一清除，非法端口由 checkPortRange 负责，
+    // 端口冲突的标红/标题也必须保留，不能被这里覆盖。
     return [];
   }
 
@@ -1816,9 +1866,9 @@
     return bad;
   }
 
-  // 对外域名（direct_host）合法域名校验：与 sb00.sh 的 is_valid_domain 一致（IPv4/IPv6/带路径/单标签 均拒绝）
+  // 对外域名（direct_host）合法域名校验：与 sb00.sh 的 is_valid_domain 一致（IPv4/IPv6/带路径/单标签 均拒绝，支持 xn-- punycode 后缀）
   function isDomain(v) {
-    return /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/.test(v);
+    return /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9-]{0,57}[a-zA-Z0-9])$/.test(v);
   }
   // direct_host 校验：开关关闭或为空时不报错；开启且非合法域名时报错（输入框标红 + 命令区 # 注释）
   function checkDirectHost() {
@@ -1872,7 +1922,8 @@
   function syncMtpnMode() {
     var mode = val('mtpn-mode');
     var isTelemt = mode === 'telemt';
-    $id('mtpn-secret-label').textContent = isTelemt ? 'TELEMT_SECRET' : 'SECRET';
+    // 两种安装模式都读取 SECRET（TELEMT_SECRET 只用于子账号管理命令）
+    $id('mtpn-secret-label').textContent = 'SECRET';
     // ② Telemt 专属参数：仅 Telemt 模式显示
     var tCard = $id('mtpn-telemt-card');
     var tLock = $id('mtpn-telemt-lock');
@@ -2083,7 +2134,8 @@
     if (!el) return;
     el.textContent = msg;
     el.style.display = '';
-    el.style.color = isErr ? '#ff8f8f' : '#7ee787';
+    el.classList.toggle('ok-msg', !isErr);
+    el.classList.toggle('err-msg', isErr);
     if (NOTE_TIMER) clearTimeout(NOTE_TIMER);
     NOTE_TIMER = setTimeout(function () { el.style.display = 'none'; }, isErr ? 10000 : 14000);
     // 报错提示 4 秒内不被“聚焦提示”覆盖（例如点了按钮又被 focusCmd 抢走文案）
@@ -2216,14 +2268,20 @@
     }
     var tailParts = [];
     var wrapperOpt = false;
+    var shellOpt = false;
     tailWords.forEach(function (w) {
-      if (isWrapperWord(w)) { wrapperOpt = true; return; }
+      if (isWrapperWord(w)) { wrapperOpt = true; shellOpt = false; return; }
       if (wrapperOpt && isWrapperOpt(w)) return;
-      if (isShellWord(w) || /^[;&|]+$/.test(w) || w.indexOf('<(') === 0 || w.indexOf('=') >= 0) {
+      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; return; }
+      // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过
+      if (shellOpt && isWrapperOpt(w)) return;
+      if (/^[;&|]+$/.test(w) || w.indexOf('<(') === 0 || w.indexOf('=') >= 0) {
         wrapperOpt = false;
+        shellOpt = false;
         return;
       }
       wrapperOpt = false;
+      shellOpt = false;
       tailParts.push(w);
     });
     var tail = tailParts.join(' ');
@@ -2302,6 +2360,10 @@
   function splitList(v) {
     return String(v == null ? '' : v).split(',').map(function (x) { return x.trim().toLowerCase(); }).filter(function (x) { return !!x; });
   }
+  // REPORT_EXCLUDE 在脚本侧会把空格/换行也当分隔符（转成逗号），反推时同样兼容
+  function splitExcludeList(v) {
+    return String(v == null ? '' : v).split(/[\s,]+/).map(function (x) { return x.trim().toLowerCase(); }).filter(function (x) { return !!x; });
+  }
 
   // 命令里可能出现的环境变量（大写）：反推回填前用来判断是否至少认识一项，避免把无关命令当成空设置回填并清空表单
   var SB_KNOWN_KEYS = {
@@ -2310,7 +2372,7 @@
     OS_TUNE_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
     WS_CDN: 1, WS_CDN_MODE: 1, WS_CDN_CF_HOST: 1, WS_CDN_SNI: 1, WS_CDN_CF_PT: 1,
     HYPT: 1, VLRT: 1, TUPT: 1, ANYPT: 1, HY_SNI: 1, VL_SNI: 1, TU_SNI: 1, ANY_SNI: 1,
-    UUID: 1, NAME: 1, IPPZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
+    UUID: 1, NAME: 1, IPPZ: 1, IPZZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
   };
   ['VMESS', 'VLESS', 'TROJAN'].forEach(function (x) {
     SB_KNOWN_KEYS['ARGO_' + x + '_CF_HOST'] = 1; SB_KNOWN_KEYS['ARGO_' + x + '_CF_PT'] = 1;
@@ -2348,19 +2410,18 @@
       el.checked = !!val; n++;
     }
     // 1) 开关先行：sync* 会按开关清空/禁用字段，顺序反了会被吃掉
-    // socks5_wl_flag=false 本身不代表启用了 Socks5，只有端口/账号/白名单或 true 才启用
-    if (e.SOCKS5PT || e.SOCKS5_USERNAME || e.SOCKS5_PASSWORD || e.SOCKS5_IPS || String(e.SOCKS5_WL_FLAG || '').toLowerCase() === 'true') put('socks5-on', 'on');
+    // socks5_wl_flag=false 本身不代表启用了 Socks5，只有端口/账号/白名单或 true/1/yes/on 才启用
+    if (e.SOCKS5PT || e.SOCKS5_USERNAME || e.SOCKS5_PASSWORD || e.SOCKS5_IPS || isTrueVal(e.SOCKS5_WL_FLAG)) put('socks5-on', 'on');
     if (e.DIRECT_HOST) put('direct-host-on', 'on');
-    if (e.DIRECT_HOST_ON) {
-      // 显式 off 要覆盖前面由 DIRECT_HOST 打开的开关；支持 on / 1 / true 视为启用
-      var dho = String(e.DIRECT_HOST_ON).trim().toLowerCase();
-      var dhoOn = dho === 'on' || dho === '1' || dho === 'true';
+    if (e.DIRECT_HOST_ON !== undefined) {
+      // 显式 off 要覆盖前面由 DIRECT_HOST 打开的开关；支持 on / 1 / true / yes 视为启用
+      var dhoOn = isTrueVal(e.DIRECT_HOST_ON);
       var dhoEl = $id('direct-host-on');
       if (dhoEl) { dhoEl.value = dhoOn ? 'on' : ''; n++; }
     }
-    if (e.REPORT_FLAG) put('report-flag', e.REPORT_FLAG === '1' ? '1' : '');
-    if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', String(e.OS_TUNE_ON_INSTALL) === '0' ? '0' : '');
-    if (e.OS_TUNE) put('os-tune-on', String(e.OS_TUNE) === '0' ? '0' : '');
+    if (e.REPORT_FLAG !== undefined && isTrueVal(e.REPORT_FLAG)) put('report-flag', '1');
+    if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', isTrueVal(e.OS_TUNE_ON_INSTALL) ? '' : '0');
+    if (e.OS_TUNE) put('os-tune-on', isTrueVal(e.OS_TUNE) ? '' : '0');
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
     var argoSep = String(e.ARGO_MODE || '').toLowerCase() === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
@@ -2424,16 +2485,16 @@
     // 5) 其余标量
     put('uuid', e.UUID);
     put('name', e.NAME);
-    put('ippz', e.IPPZ);
+    put('ippz', e.IPZZ || e.IPPZ);
     put('out_ip', e.OUT_IP);
     put('direct_host', e.DIRECT_HOST);
     put('reality_private', e.REALITY_PRIVATE);
     put('socks5pt', e.SOCKS5PT);
     put('socks5-username', e.SOCKS5_USERNAME);
     put('socks5-password', e.SOCKS5_PASSWORD);
-    if (String(e.SOCKS5_WL_FLAG || '').toLowerCase() === 'true') put('socks5-wl', 'on');
+    if (isTrueVal(e.SOCKS5_WL_FLAG)) put('socks5-wl', 'on');
     put('socks5-ips', e.SOCKS5_IPS);
-    if (String(e.SUBSCRIBE || '').toLowerCase() === 'true') put('subscribe', 'true');
+    if (isTrueVal(e.SUBSCRIBE)) put('subscribe', 'true');
     put('nginx_pt', e.NGINX_PT);
     put('report-base', e.REPORT_BASE);
     put('report-token', e.REPORT_TOKEN);
@@ -2445,9 +2506,9 @@
     }
     // 自动上报开启（或命令显式带了 REPORT_EXCLUDE）时按命令清空/回填勾选；
     // 命令没开启自动上报也没带 REPORT_EXCLUDE 时恢复默认勾选（默认排除 Socks5），避免粘贴普通命令后默认值丢失
-    var ex = splitList(e.REPORT_EXCLUDE);
+    var ex = splitExcludeList(e.REPORT_EXCLUDE);
     var exMatched = 0;
-    if (String(e.REPORT_FLAG || '') === '1' || e.REPORT_EXCLUDE !== undefined) {
+    if (isTrueVal(e.REPORT_FLAG) || e.REPORT_EXCLUDE !== undefined) {
       document.querySelectorAll('.report-ex').forEach(function (c) { c.checked = false; });
       ex.forEach(function (x) {
         var found = false;
@@ -2521,7 +2582,8 @@
       put('mtpn-secret', e.SECRET);
     } else {
       put('mtpn-user', e.TELEMT_USER);
-      put('mtpn-secret', e.TELEMT_SECRET);
+      // 当前脚本 Telemt 安装也读 SECRET；兼容旧界面生成过的 TELEMT_SECRET 写法
+      put('mtpn-secret', e.SECRET || e.TELEMT_SECRET);
       put('mtpn-quota', e.TELEMT_QUOTA);
       put('mtpn-expire', e.TELEMT_EXPIRE);
       put('mtpn-sup', e.TELEMT_SPEED_UP);
