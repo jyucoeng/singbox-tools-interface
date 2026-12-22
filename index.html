@@ -830,7 +830,7 @@
           <span class="li">· 想让判定没有歧义，就把国家码放在第一段之后（<code>hk-1</code>、<code>dd-us-sje</code>、<code>圣何塞-us-1</code>），或者干脆用中文地区词。
             两个都是真国家码时会取靠后的那个（<code>sg-jp-1</code> → 日本）。<code>la-1</code> 这种认成老挝的没办法——<code>LA</code> 确实是 Laos 的国家码，换 <code>lax-1</code> 就行。</span>
           <span class="li">· 来源：不用设，留空就只上报 <code>default</code>。</span>
-          <span class="li">· 不上报的协议：按脚本实际生成的节点形态分（直连 / Argo / CDN 回源），勾上哪个就不报哪个（勾选项会以 <code>REPORT_EXCLUDE=…</code> 写进安装命令）；默认勾上 Socks5——多数客户端不吃它，混进订阅只会刷报错。全都不勾 = 全部上报；脚本本身不传这个变量时也不做任何过滤，过滤范围以本页勾选为准。</span>
+          <span class="li">· 不上报的协议：按脚本实际生成的节点形态分（直连 / Argo / CDN 回源），勾上哪个就不报哪个（勾选项会以 <code>REPORT_EXCLUDE=…</code> 写进安装命令）；默认勾上 Socks5——多数客户端不吃它，混进订阅只会刷报错。全都不勾 = 全部上报（会覆盖清除服务器上旧的排除项），过滤范围以本页勾选为准。</span>
           <span class="li">· 也支持前缀写法：命令行或 conf 里填 <code>vless</code> 等于把三种 vless 一起排除，填 <code>trojan</code> 同理。</span>
           <span class="li">· Socks5 / AnyTLS 也会作为节点进入订阅，客户端不支持时可以直接把它们勾掉。</span>
           <span class="li">· 存储：<code>/root/doraemon/submerge.conf</code>，属主 root、权限 600（换凭证 / 开关上报都会重写并重新设回 600）；<code>submerge.state</code> 记录上报结果，同为 600。</span>
@@ -1146,12 +1146,12 @@
   }
   // TELEMT_EXPIRE 格式校验：脚本接受 YYYY-MM-DD（当天 23:59:59）或 YYYY-MM-DD HH:MM:SS
   function validExpire(v) {
-    var m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(v);
+    var m = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}):(\d{2}))?$/.exec(v);
     if (!m) return false;
     var mo = +m[2], d = +m[3];
     if (mo < 1 || mo > 12 || d < 1 || d > new Date(+m[1], mo, 0).getDate()) return false;
     if (m[4] === undefined) return true;
-    var h = +m[4], mi = +m[5], s = m[6] === undefined ? 0 : +m[6];
+    var h = +m[4], mi = +m[5], s = +m[6];
     return h < 24 && mi < 60 && s < 60;
   }
   // 字段错误统一入口：输入框标红 + 顶部横幅记录；返回可直接放进命令框的注释
@@ -1528,7 +1528,9 @@
       strEnv('REPORT_MACHINE', 'report-machine-auto', envs);
       // 勾选「不上报的协议」：英文逗号拼接，脚本按 scheme 过滤节点
       var ex = reportExclude();
-      if (ex) envs.push(['REPORT_EXCLUDE', qv(ex)]);
+      // 全都不勾 = 全部上报。sb.sh 只在 REPORT_EXCLUDE 非空时覆盖 submerge.conf 里旧的排除项，
+      // 传空串会被忽略导致旧排除项继续生效；这里传一个不在协议表里的占位值，脚本归一化后即空列表。
+      envs.push(['REPORT_EXCLUDE', qv(ex || 'none')]);
     } else {
       envs.push(['REPORT_FLAG', "'0'"]);
     }
@@ -1802,14 +1804,15 @@
       var v = el ? String(el.value).trim() : '';
       vals[id] = v;
       var eff = '';
-      if (v && isValidPort(v)) {
+      if (id === 'argo_pt') {
+        // Argo 未启用（含启用但未勾选任何协议）时隧道配置隐藏且 buildSb 不下发 argo_pt，
+        // 输入框里的旧值不会生效，脚本仍按默认 8001 参与检查；启用时非法值同样回退默认。
+        eff = needNginx ? ((argoActive && v && isValidPort(v)) ? v : ARGO_DEFAULT_PORT) : '';
+      } else if (id === 'nginx_pt') {
+        // 订阅未开启时 nginx_pt 不下发，脚本按默认 8080 参与检查；开启时非法值同样回退默认。
+        eff = needNginx ? ((subscribeOn && v && isValidPort(v)) ? v : NGINX_DEFAULT_PORT) : '';
+      } else if (v && isValidPort(v)) {
         eff = v;
-      } else if (id === 'argo_pt' && needNginx) {
-        // 非法值会被 numEnv 剔除，脚本回退到默认 8001
-        eff = ARGO_DEFAULT_PORT;
-      } else if (id === 'nginx_pt' && needNginx) {
-        // 非法值会被 numEnv 剔除，脚本回退到默认 8080
-        eff = NGINX_DEFAULT_PORT;
       }
       effs[id] = eff;
       if (eff) (groups[eff] = groups[eff] || []).push(id);
@@ -1825,11 +1828,11 @@
         var others = groups[eff].filter(function (x) { return x !== id; })
                                 .map(function (x) { return PORT_LABELS[x] || x; }).join('、');
         var fallbackNote = '';
-        if (!v) {
-          var hiddenDefault = (id === 'argo_pt' && !argoActive) || (id === 'nginx_pt' && !subscribeOn);
-          fallbackNote = hiddenDefault
-            ? '（对应开关未启用时脚本仍会按默认 ' + eff + ' 参与端口检查）'
-            : '（留空将使用默认 ' + eff + '）';
+        var hiddenDefault = (id === 'argo_pt' && !argoActive) || (id === 'nginx_pt' && !subscribeOn);
+        if (hiddenDefault) {
+          fallbackNote = '（对应开关未启用，脚本仍按默认端口 ' + eff + ' 参与端口检查）';
+        } else if (!v) {
+          fallbackNote = '（留空将使用默认 ' + eff + '）';
         } else if (!isValidPort(v)) {
           fallbackNote = '（无效值已剔除，将使用默认 ' + eff + '）';
         }
@@ -1845,14 +1848,16 @@
     Object.keys(groups).forEach(function (v) {
       if (groups[v].length > 1) {
         var usesDefault = groups[v].some(function (id) {
-          return (id === 'argo_pt' || id === 'nginx_pt') && !isValidPort(vals[id]);
+          if (id === 'argo_pt') return !argoActive || !isValidPort(vals[id]);
+          if (id === 'nginx_pt') return !subscribeOn || !isValidPort(vals[id]);
+          return false;
         });
         var hiddenNames = groups[v].filter(function (id) {
           return (id === 'argo_pt' && !argoActive) || (id === 'nginx_pt' && !subscribeOn);
         }).map(function (id) { return PORT_LABELS[id] || id; });
         var conflictNotes = [];
-        if (usesDefault) conflictNotes.push('留空或无效项将使用脚本默认端口');
         if (hiddenNames.length) conflictNotes.push(hiddenNames.join('、') + ' 当前未显示，脚本仍会按默认端口 ' + v + ' 参与检查');
+        else if (usesDefault) conflictNotes.push('留空或无效项将使用脚本默认端口');
         msgs.push('端口 ' + v + ' 冲突：' + groups[v].map(function (x) { return PORT_LABELS[x] || x; }).join('、') +
           ' 使用了同一个端口' + (conflictNotes.length ? '（' + conflictNotes.join('；') + '）' : ''));
       }
@@ -2544,16 +2549,24 @@
 
   // 从下载地址里识别脚本名：必须是路径末段的 sb.sh / sb0*.sh / mtp-new.sh，
   // 避免把 mysb.sh、xmtp-new.sh 这类别的脚本误认成界面支持的两个脚本。
+  // 传入完整 URL 时只看路径部分，避免 ?next=/sb.sh 这类查询参数/片段造成误判。
   function detectScript(text) {
-    if (/(?:^|\/)mtp-new\.sh(?:[?#\s"'()]|$)/.test(text)) return 'mtpnew';
-    if (/(?:^|\/)sb0*\.sh(?:[?#\s"'()]|$)/.test(text)) return 'sb';
+    var s = String(text || '');
+    var m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(s);
+    if (m) {
+      s = s.slice(m[0].length).replace(/[?#][\s\S]*$/, '');
+      var slash = s.indexOf('/');
+      s = slash >= 0 ? s.slice(slash) : '';
+    }
+    if (/(?:^|\/)mtp-new\.sh(?:[?#\s"'()]|$)/.test(s)) return 'mtpnew';
+    if (/(?:^|\/)sb0*\.sh(?:[?#\s"'()]|$)/.test(s)) return 'sb';
     return '';
   }
 
   function parseCmdText(text) {
     var raw = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     var toks = tokenizeCmd(raw);
-    var env = {}, keys = [], words = [], fetchScript = '', fetchToken = '', hasFetchToken = false;
+    var env = {}, keys = [], words = [], fetchTokens = [], fetchScript = '', fetchToken = '', hasFetchToken = false;
     var hasContinuation = /\\\n/.test(raw);
     toks.forEach(function (t) {
       if (t && typeof t === 'object') { env[t.k.toUpperCase()] = t.v; keys.push(t.k); }
@@ -2561,7 +2574,7 @@
         if (t.indexOf('<(') === 0) {
           hasFetchToken = true;
           if (!fetchToken) fetchToken = t;
-          if (!fetchScript) fetchScript = detectScript(t);
+          fetchTokens.push(t);
         }
         words.push(t);
       }
@@ -2613,6 +2626,34 @@
       return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)(?:.*)$/.test(w);
     }
     function redirNeedsArg(w) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(w); }
+    // 只从下载命令的 URL 识别脚本名：避免把 tee / -o 的本地输出路径（如 /tmp/sb.sh）当成下载来源
+    function scriptFromCommandText(text) {
+      var toks = tokenizeCmd(String(text || '')).filter(function (x) { return typeof x === 'string'; });
+      var cmdSegs = [[]];
+      toks.forEach(function (w) {
+        if (/^[;&|]+$/.test(w)) cmdSegs.push([]);
+        else cmdSegs[cmdSegs.length - 1].push(w);
+      });
+      var sawDownloader = false;
+      for (var ci = 0; ci < cmdSegs.length; ci++) {
+        if (!firstDownloaderWord(cmdSegs[ci])) continue;
+        sawDownloader = true;
+        var urls = cmdSegs[ci].filter(function (w) { return w.indexOf('://') >= 0; });
+        if (urls.length) {
+          for (var uj = 0; uj < urls.length; uj++) {
+            var ds = detectScript(urls[uj]);
+            if (ds) return ds;
+          }
+        } else {
+          var segScript = detectScript(cmdSegs[ci].join(' '));
+          if (segScript) return segScript;
+        }
+      }
+      return sawDownloader ? '' : detectScript(text);
+    }
+    fetchTokens.forEach(function (t) {
+      if (!fetchScript) fetchScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
+    });
     // 支持任意管道写法（curl -Ls URL | tee /tmp/sb.sh | bash -s -- rep）：
     // 按 | 分段，找 shell 段，要求它前面某段是 curl/wget 下载命令
     var segs = [[]];
@@ -2645,7 +2686,7 @@
           });
           hasFetchToken = true;
           fetchToken = fetchCmd || joinedLeft;
-          fetchScript = detectScript(fetchCmd || joinedLeft);
+          fetchScript = scriptFromCommandText(fetchCmd || joinedLeft);
           pipeRest = seg.slice(ri + 1);
           while (pipeRest.length && isShellOpt(pipeRest[0])) {
             var shellNeedArg = shellOptNeedsArg(pipeRest[0]);
@@ -2664,6 +2705,23 @@
         if (words[wi].indexOf('://') >= 0) continue;
         script = detectScript(words[wi]);
         if (script) localScriptWord = words[wi];
+      }
+      if (localScriptWord) {
+        // 本地路径若来自下载命令的输出（如 curl -o /tmp/sb.sh URL/install.sh && bash /tmp/sb.sh），
+        // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
+        var localSegs = [[]];
+        words.forEach(function (w) {
+          if (/^[;&|]+$/.test(w)) localSegs.push([]);
+          else localSegs[localSegs.length - 1].push(w);
+        });
+        for (var li = 0; li < localSegs.length; li++) {
+          var lseg = localSegs[li];
+          if (!segHasDownloader(lseg)) continue;
+          if (lseg.indexOf(localScriptWord) < 0) continue;
+          script = scriptFromCommandText(lseg.join(' '));
+          if (!script) { localScriptWord = ''; hasFetchToken = true; }
+          break;
+        }
       }
     }
     var tailWords = pipeRest !== null ? pipeRest : words;
@@ -2723,7 +2781,10 @@
       atCmdStart = false;
       tailParts.push(w);
     });
-    var tail = tailParts.join(' ');
+    // 脚本侧对第一个尾部参数大小写不敏感（REP / INS / LIST key 等），统一小写后再匹配
+    var tailNorm = tailParts.slice();
+    if (tailNorm.length) tailNorm[0] = tailNorm[0].toLowerCase();
+    var tail = tailNorm.join(' ');
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
         env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
@@ -2986,6 +3047,8 @@
       ex.forEach(function (x) {
         // 与脚本 submerge_exclude_list 的别名归一化一致：hy2 / hy / hysteria 都指 hysteria2
         if (x === 'hy2' || x === 'hy' || x === 'hysteria') x = 'hysteria2';
+        // 生成命令时「全都不勾」会写 REPORT_EXCLUDE='none' 清除旧排除项，脚本归一化后为空列表
+        if (x === 'none') return;
         var found = false;
         document.querySelectorAll('.report-ex').forEach(function (c) {
           // 脚本支持前缀写法（vless / trojan 等）：展开成对应的全部具体协议
@@ -3131,9 +3194,12 @@
     if (p.lineMode) $id('line-mode').value = p.lineMode;
     regen();
     var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，界面没有对应选项或字段）' : '';
-    var tailWhere = isMg ? '，子账号命令已生成在 ④ 的框里' : '，下方命令已按回填结果重新生成';
-    flashNote('✅ 已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
-      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length);
+    var mgBad = isMg && String($id('mg-out').value || '').indexOf('# ⚠️') === 0;
+    var tailWhere = isMg
+      ? (mgBad ? '，但子账号命令参数还不完整（见 ④ 的提示）' : '，子账号命令已生成在 ④ 的框里')
+      : '，下方命令已按回填结果重新生成';
+    flashNote((mgBad ? '⚠️ ' : '✅ ') + '已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
+      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length || mgBad);
     return true;
   }
 
