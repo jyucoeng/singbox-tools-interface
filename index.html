@@ -2356,6 +2356,7 @@
       if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\\') { i++; continue; }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
       if (c === ';' || c === '|' || (c === '&' && src.charAt(i + 1) !== '>')) {
+        if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; continue; }
         start = i;
         while (i < n && src.charAt(i) === c) i++;
         out.push(src.slice(start, i));
@@ -2411,6 +2412,24 @@
           var next = src.charAt(i + 1);
           if (!((w === '' && next === '>') || prev === '>' || prev === '<')) break;
         }
+        // 普通词里的引号也要按 shell 规则去掉，支持 bash <(curl ...) 'list key' 这类带引号的尾部动作
+        if (c === "'") {
+          i++;
+          while (i < n && src.charAt(i) !== "'") { w += src.charAt(i); i++; }
+          if (i < n) i++;
+          continue;
+        }
+        if (c === '"') {
+          i++;
+          while (i < n && src.charAt(i) !== '"') {
+            if (src.charAt(i) === '\\' && (src.charAt(i + 1) === '"' || src.charAt(i + 1) === '\\')) {
+              w += src.charAt(i + 1); i += 2; continue;
+            }
+            w += src.charAt(i); i++;
+          }
+          if (i < n) i++;
+          continue;
+        }
         w += c; i++;
       }
       out.push(w);
@@ -2442,7 +2461,7 @@
         words.push(t);
       }
     });
-    function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec)$/.test(w); }
+    function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec|nohup|time)$/.test(w); }
     function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh)$/.test(w); }
     function isWrapperOpt(w) { return /^-[A-Za-z-]+(?:=.*)?$/.test(w); }
     // shell 自身选项既可能是 -x/-o，也可能是 +x/+o（如 bash +o pipefail）
@@ -2457,7 +2476,9 @@
     }
     function shellOptNeedsArg(w) { return /^[-+][A-Za-z]*[oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
     function isDownloaderWord(w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); }
-    function segHasDownloader(seg) {
+    // 找出一段命令里真正作为命令执行的下载器（跳过 sudo/env/nohup 等包装词）；
+    // 不能直接在整段文本里搜 curl/wget，否则 URL 里含 wget/curl 字样（如 https://wget.example.com/sb.sh）会误判下载方式
+    function firstDownloaderWord(seg) {
       var i = 0;
       while (i < seg.length && isWrapperWord(seg[i])) {
         var wn = wrapperName(seg[i]);
@@ -2468,7 +2489,10 @@
           if (needArg && i < seg.length) i++;
         }
       }
-      return i < seg.length && isDownloaderWord(seg[i]);
+      return (i < seg.length && isDownloaderWord(seg[i])) ? wrapperName(seg[i]) : '';
+    }
+    function segHasDownloader(seg) {
+      return !!firstDownloaderWord(seg);
     }
     // 同一段里可能用 ; / && 接了别的命令（如 cd /tmp; curl URL | bash），只看最后一个命令
     function lastCommand(seg) {
@@ -2512,7 +2536,7 @@
           var fetchCmd = '';
           before.forEach(function (s) {
             var lc = lastCommand(s);
-            if (segHasDownloader(lc)) fetchCmd = lc.join(' ');
+            if (firstDownloaderWord(lc)) fetchCmd = lc.join(' ');
           });
           hasFetchToken = true;
           fetchToken = fetchCmd || joinedLeft;
@@ -2529,8 +2553,10 @@
     var localScriptWord = '';
     var script = fetchScript;
     if (!script && pipeRest === null) {
-      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据
+      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据。
+      // 跳过 URL（含 ://），否则 curl -o /tmp/sb.sh URL/sb.sh && bash /tmp/sb.sh 会把 URL 误当成脚本路径
       for (var wi = 0; wi < words.length && !script; wi++) {
+        if (words[wi].indexOf('://') >= 0) continue;
         script = detectScript(words[wi]);
         if (script) localScriptWord = words[wi];
       }
@@ -2543,6 +2569,7 @@
     var wrapper = '';
     var skipNext = false;
     var sawInvocation = pipeRest !== null;
+    var atCmdStart = pipeRest === null;
     var done = false;
     tailWords.forEach(function (w) {
       if (done) return;
@@ -2552,9 +2579,12 @@
         if (wrapperOptNeedsArg(wrapper, w)) skipNext = true;
         return;
       }
-      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; sawInvocation = true; return; }
-      // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作
-      if (localScriptWord && w === localScriptWord) { wrapperOpt = false; shellOpt = false; sawInvocation = true; return; }
+      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; sawInvocation = true; atCmdStart = false; return; }
+      // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作；
+      // 但下载命令里的 -o /tmp/sb.sh 这类参数不是脚本调用，只有处于命令开头或 shell 之后才算
+      if (localScriptWord && w === localScriptWord && (shellOpt || atCmdStart)) {
+        wrapperOpt = false; shellOpt = false; sawInvocation = true; atCmdStart = false; return;
+      }
       // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过；
       // 带参数的选项（-o pipefail / +o pipefail / --rcfile FILE）连参数一起跳过
       if (shellOpt && isShellOpt(w)) {
@@ -2573,6 +2603,7 @@
         tailParts = [];
         wrapperOpt = false;
         shellOpt = false;
+        atCmdStart = true;
         return;
       }
       // 进程替换 <(curl ...) 是 bash 的参数，不能打断 shell 选项的识别（如 bash <(...) -s -- rep）
@@ -2584,6 +2615,7 @@
       }
       wrapperOpt = false;
       shellOpt = false;
+      atCmdStart = false;
       tailParts.push(w);
     });
     var tail = tailParts.join(' ');
@@ -2595,8 +2627,18 @@
     // 下载方式也从 bash <(...) / curl ... | bash 里反推，避免粘贴 wget 命令后又变回 curl
     var dl = '';
     if (fetchToken) {
-      if (/\bwget\b/.test(fetchToken)) dl = 'wget';
-      else if (/\bcurl\b/.test(fetchToken)) dl = 'curl';
+      var dlToks = tokenizeCmd(fetchToken.indexOf('<(') === 0 ? fetchToken.slice(2, -1) : fetchToken)
+        .filter(function (x) { return typeof x === 'string'; });
+      dl = firstDownloaderWord(lastCommand(dlToks));
+    }
+    if (!dl && words.length) {
+      // 下载到本地再执行（curl -o /tmp/sb.sh URL && bash /tmp/sb.sh）时没有 fetchToken，从命令段里找下载器
+      var dlSegs = [[]];
+      words.forEach(function (w) {
+        if (/^[;&|]+$/.test(w)) dlSegs.push([]);
+        else dlSegs[dlSegs.length - 1].push(w);
+      });
+      for (var di = 0; di < dlSegs.length && !dl; di++) dl = firstDownloaderWord(dlSegs[di]);
     }
     // 有行尾反斜杠续行说明是「多行」命令；单行变量则用「单行」格式重生成
     var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
@@ -2620,6 +2662,8 @@
   var MTP_FORM_IDS = ['mtpn-mode', 'mtpn-port', 'mtpn-domain', 'mtpn-ipmode', 'mtpn-secret', 'mtpn-user',
     'mtpn-quota', 'mtpn-expire', 'mtpn-sup', 'mtpn-sdn', 'mtpn-reset', 'mtpn-tail',
     'mg-ready', 'mg-cmd', 'mg-user', 'mg-quota', 'mg-expire', 'mg-port', 'mg-secret', 'mg-out'];
+  // ④ Telemt 子账号管理字段：反推子账号命令时只重置这一组，保留 ①②③ 安装设置
+  var MG_FORM_IDS = ['mg-ready', 'mg-cmd', 'mg-user', 'mg-quota', 'mg-expire', 'mg-port', 'mg-secret', 'mg-out'];
   var DEFAULTS = {};
   var REPORT_EX_DEFAULTS = [];
   function captureDefaults() {
@@ -2638,14 +2682,17 @@
       c.checked = !!REPORT_EX_DEFAULTS[i];
     });
   }
-  function resetForm(tab) {
-    (tab === 'sb' ? SB_FORM_IDS : MTP_FORM_IDS).forEach(function (id) {
+  function resetIds(ids) {
+    ids.forEach(function (id) {
       var el = $id(id), d = DEFAULTS[id];
       if (!el || !d) return;
       if (el.type === 'checkbox' || el.type === 'radio') el.checked = d.c;
       else el.value = d.v;
       if (d.a !== null) el.setAttribute('data-auto', d.a);
     });
+  }
+  function resetForm(tab) {
+    resetIds(tab === 'sb' ? SB_FORM_IDS : MTP_FORM_IDS);
     if (tab === 'sb') resetReportExDefaults();
   }
   function switchTab(t) {
@@ -2729,8 +2776,11 @@
     }
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
-    var argoSep = String(e.ARGO_MODE || '').toLowerCase() === 'separate' || !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
-    var argoMentioned = !!(argo.length || argoSep || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT);
+    var argoModeRaw = String(e.ARGO_MODE || '').trim().toLowerCase();
+    var argoSepFields = !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
+    // 显式 ARGO_MODE=shared 优先于「出现专属字段即推断 separate」，避免把统一模式命令误改成分开模式
+    var argoSep = argoModeRaw === 'separate' || (argoModeRaw !== 'shared' && argoSepFields);
+    var argoMentioned = !!(argo.length || argoSep || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT);
     // 隧道类型：显式 TUNNEL_TYPE 优先；带 agn/agk 视为固定隧道；只出现 argo 参数（无 agn/agk）则生成时用的是临时隧道
     var tunnelType = String(e.TUNNEL_TYPE || '').trim().toLowerCase();
     if (tunnelType === 'tmp' || tunnelType === 'temporary' || tunnelType === 'temp') put('tunnel-type', 'tmp');
@@ -2758,10 +2808,13 @@
 
     // 3) WS-CDN（分开模式只写各协议专属字段，含专属回源域名 SNI，必须一并识别为 separate）
     var ws = splitList(e.WS_CDN);
-    var wsSep = String(e.WS_CDN_MODE || '').toLowerCase() === 'separate' || !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
+    var wsModeRaw = String(e.WS_CDN_MODE || '').trim().toLowerCase();
+    var wsSepFields = !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
       e.WS_CDN_VLESS_CF_HOST || e.WS_CDN_VLESS_CF_PT || e.WS_CDN_VLESS_SNI ||
       e.WS_CDN_TROJAN_CF_HOST || e.WS_CDN_TROJAN_CF_PT || e.WS_CDN_TROJAN_SNI);
-    if (ws.length || wsSep || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
+    // 显式 WS_CDN_MODE=shared 优先于专属字段推断
+    var wsSep = wsModeRaw === 'separate' || (wsModeRaw !== 'shared' && wsSepFields);
+    if (ws.length || wsSep || wsSepFields || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
       put('ws-cdn-on', 'on');
       put('ws-cdn-mode', wsSep ? 'separate' : 'shared');
       ws.forEach(function (x) { on('ws-cdn-' + x, true); });
@@ -2876,20 +2929,33 @@
       put('mg-expire', e.TELEMT_EXPIRE);
       put('mg-port', e.TELEMT_DEDICATED_PORT);
       put('mg-secret', e.TELEMT_SECRET);
-      // 子账号管理卡片没有限速输入框：明确提示这两项未匹配，避免静默丢弃
-      if (e.TELEMT_SPEED_UP && APPLY_FAIL.indexOf('TELEMT_SPEED_UP') < 0) APPLY_FAIL.push('TELEMT_SPEED_UP');
-      if (e.TELEMT_SPEED_DOWN && APPLY_FAIL.indexOf('TELEMT_SPEED_DOWN') < 0) APPLY_FAIL.push('TELEMT_SPEED_DOWN');
+      // 子账号管理卡片没有限速/重置日/安装参数输入框：明确提示未匹配，避免静默丢弃
+      ['PORT', 'DOMAIN', 'IP_MODE', 'INSTALL_MODE', 'SECRET', 'TELEMT_SPEED_UP', 'TELEMT_SPEED_DOWN', 'TELEMT_RESET_DAY'].forEach(function (k) {
+        if (e[k] && APPLY_FAIL.indexOf(k) < 0) APPLY_FAIL.push(k);
+      });
       return done();
     }
     // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端
     var installMode = String(e.INSTALL_MODE || '').trim().toLowerCase();
-    var mode = (installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust') ? 'telemt' : 'go';
+    var telemtAlias = installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust';
+    var explicitGo = installMode === 'go';
+    // 没写 INSTALL_MODE（或写了非 go 值）但带了 Telemt 专属参数时，按 Telemt 安装命令回填，避免这些设置被静默丢弃
+    var hasTelemtInstallKeys = !!(e.TELEMT_USER !== undefined || e.TELEMT_QUOTA !== undefined || e.TELEMT_EXPIRE !== undefined ||
+      e.TELEMT_SPEED_UP !== undefined || e.TELEMT_SPEED_DOWN !== undefined || e.TELEMT_RESET_DAY !== undefined ||
+      e.TELEMT_SECRET !== undefined);
+    var mode = (telemtAlias || (!explicitGo && hasTelemtInstallKeys)) ? 'telemt' : 'go';
     put('mtpn-mode', mode);
     put('mtpn-port', e.PORT);
     put('mtpn-domain', e.DOMAIN);
     put('mtpn-ipmode', e.IP_MODE);
     if (mode === 'go') {
       put('mtpn-secret', e.SECRET);
+      // 显式 Go 模式却带了 Telemt 专属变量：脚本不会使用，提示未匹配
+      if (explicitGo) {
+        ['TELEMT_USER', 'TELEMT_QUOTA', 'TELEMT_EXPIRE', 'TELEMT_SPEED_UP', 'TELEMT_SPEED_DOWN', 'TELEMT_RESET_DAY', 'TELEMT_SECRET'].forEach(function (k) {
+          if (e[k] && APPLY_FAIL.indexOf(k) < 0) APPLY_FAIL.push(k);
+        });
+      }
     } else {
       put('mtpn-user', e.TELEMT_USER);
       // 当前脚本 Telemt 安装也读 SECRET；兼容旧界面生成过的 TELEMT_SECRET 写法
@@ -2900,6 +2966,8 @@
       put('mtpn-sdn', e.TELEMT_SPEED_DOWN);
       put('mtpn-reset', e.TELEMT_RESET_DAY);
     }
+    // 专属端口只属于 ④ 子账号管理命令，安装命令界面没有对应字段：提示未匹配而不是静默丢弃
+    if (e.TELEMT_DEDICATED_PORT && APPLY_FAIL.indexOf('TELEMT_DEDICATED_PORT') < 0) APPLY_FAIL.push('TELEMT_DEDICATED_PORT');
     if (p.tail) put('mtpn-tail', p.tail);
     return done();
   }
@@ -2929,15 +2997,17 @@
       }
     }
     APPLY_FAIL = [];
+    var isMg = tab === 'mtpnew' && MG_TAILS.indexOf(p.tail) >= 0;
     switchTab(tab);
-    resetForm(tab);
+    // 子账号管理命令与安装命令是两条独立通道：只重置 ④ 的字段，保留 ①②③ 的安装设置
+    if (isMg) resetIds(MG_FORM_IDS);
+    else resetForm(tab);
     var n = tab === 'sb' ? applySb(p) : applyMtp(p);
     if (tab === 'mtpnew') syncMtpnMode();
     if (p.dl) $id('dl').value = p.dl;
     if (p.lineMode) $id('line-mode').value = p.lineMode;
     regen();
     var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，界面没有对应选项或字段）' : '';
-    var isMg = tab === 'mtpnew' && MG_TAILS.indexOf(p.tail) >= 0;
     var tailWhere = isMg ? '，子账号命令已生成在 ④ 的框里' : '，下方命令已按回填结果重新生成';
     flashNote('✅ 已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
       (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length);
