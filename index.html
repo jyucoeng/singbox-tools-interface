@@ -339,9 +339,19 @@
       /* iOS Safari 对字号 <16px 的输入框会自动放大整页，点一次弹一次 */
       input[type="text"], select, textarea { font-size: 16px; }
       select { min-height: 44px; padding: 10px 38px 10px 12px; background-position: right 14px center; }
-      /* 速查列表：命令和说明原本挤在同一行（说明被限制在 46% 宽） */
-      .crow { flex-wrap: wrap; }
-      .crow .cdesc { max-width: 100%; }
+      /* 速查列表：命令和说明原本挤在同一行（说明被限制在 46% 宽）。
+         手机端改成两行网格：第一行命令占满剩余宽度、复制按钮右对齐，
+         说明整行放到底部；否则 flex 换行后命令列会被说明挤成一条竖线。 */
+      .crow {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas: "code copy" "desc desc";
+        align-items: start;
+        gap: 4px 8px;
+      }
+      .crow code { grid-area: code; min-width: 0; word-break: break-word; overflow-wrap: anywhere; }
+      .crow .cdesc { grid-area: desc; max-width: 100%; }
+      .crow button { grid-area: copy; justify-self: end; align-self: start; }
 
       /* 输出区：两个下拉各占一行，下拉框右边缘对齐（原来 width:auto 一长一短） */
       .out-tools { gap: 8px; }
@@ -1391,11 +1401,25 @@
   }
 
   /* ---------------- Telemt 用户管理 ---------------- */
+  function mgPortClear() {
+    var el = $id('mg-port');
+    if (el) { el.classList.remove('err'); el.removeAttribute('title'); }
+  }
+  function mgPortErr(msg) {
+    var el = $id('mg-port');
+    if (el) {
+      el.classList.add('err');
+      el.setAttribute('title', msg);
+    }
+    uiError(msg);
+    return '# ⚠️ ' + msg;
+  }
   function buildMg() {
     // ④ 勾选文案里的主账号名跟随 ② TELEMT_USER 输入实时变化
     var mu = $id('mg-main-user');
     if (mu) mu.textContent = val('mtpn-user') || 'admin';
     expireClear('mg-expire');
+    mgPortClear();
     var mode = val('mtpn-mode');
     var ready = $id('mg-ready') && $id('mg-ready').checked;
     if (mode !== 'telemt' || !ready) return '';
@@ -1409,11 +1433,24 @@
     var envs = [['TELEMT_USER', qv(user)]];
     if (c === 'adduser' || c === 'moduser') {
       var mgExp = val('mg-expire');
-      if (mgExp && mgExp !== '0' && !validExpire(mgExp)) return expireErr('mg-expire');
+      // 0 只有 moduser 表示「恢复永久」；adduser 填 0 会被脚本写成非法日期
+      if (mgExp && !(c === 'moduser' && mgExp === '0') && !validExpire(mgExp)) return expireErr('mg-expire');
+      // 专属端口：adduser 必须是 1-65535；moduser 额外允许 0（恢复共享端口）
+      var mgPort = val('mg-port');
+      if (mgPort) {
+        var portOk = isValidPort(mgPort) || (c === 'moduser' && mgPort === '0');
+        if (!portOk) {
+          if (mgPort === '0') {
+            return mgPortErr('专属端口不能为 0：仅 moduser 可用 0 恢复共享端口');
+          }
+          return mgPortErr('专属端口（' + mgPort + '）不是合法端口：必须是 1-65535 的整数' +
+            (c === 'moduser' ? '，或 0 恢复共享端口' : ''));
+        }
+        envs.push(['TELEMT_DEDICATED_PORT', mgPort]);
+      }
       strEnv2('TELEMT_QUOTA', 'mg-quota', envs);
       strEnv2('TELEMT_EXPIRE', 'mg-expire', envs);
       strEnv2('TELEMT_SECRET', 'mg-secret', envs);
-      numEnv('TELEMT_DEDICATED_PORT', 'mg-port', envs);
     }
     var parts = [];
     envs.forEach(function (p) { if (p[1] !== '') parts.push(p[0] + '=' + p[1]); });
@@ -1483,14 +1520,18 @@
     if (currentTab() !== 'sb') return [];
     var el = $id('socks5pt');
     if (!el) return [];
+    var wlEl = $id('socks5-ips');
+    function clearWlErr() {
+      if (wlEl) { wlEl.classList.remove('err'); wlEl.removeAttribute('title'); }
+    }
     if (val('socks5-on') === 'on') {
       if (!val('socks5pt')) {
         el.classList.add('err');
         el.setAttribute('title', '已启用 Socks5：端口必填（可点 🎲 随机生成）');
+        clearWlErr();
         return ['已启用 Socks5 但端口为空：命令将缺少 socks5pt，Socks5 不会启用（请填写端口或点 🎲）'];
       }
       // 白名单开启但 IP 为空：脚本会 return 0 跳过 iptables，端口实际对全网开放
-      var wlEl = $id('socks5-ips');
       if (val('socks5-wl') === 'on' && !val('socks5-ips')) {
         if (wlEl) {
           wlEl.classList.add('err');
@@ -1498,11 +1539,12 @@
         }
         return ['已开启 Socks5 白名单但 IP 列表为空：脚本会跳过 iptables 规则，socks5 端口实际对所有 IP 开放（请填写白名单 IP，或把白名单关掉）'];
       }
-      if (wlEl) { wlEl.classList.remove('err'); wlEl.removeAttribute('title'); }
+      clearWlErr();
       return [];
     }
     el.classList.remove('err');
     el.removeAttribute('title');
+    clearWlErr();
     return [];
   }
 
@@ -1683,15 +1725,22 @@
   // WS-CDN SNI 拦截：SNI 不能填 IP（必须是真实子域名，CDN 按 Host/SNI 路由回源）
   function checkWsCdnSni() {
     var bad = [];
-    // 只在 sb 标签页且 WS-CDN 真正启用时校验：
-    //   否则关掉 WS-CDN / 切到 MTProxy 标签后，残留的旧值会一直报错
-    var active = currentTab() === 'sb' && val('ws-cdn-on') === 'on';
-    [['ws_cdn_sni', '共享 CDN SNI'], ['ws_cdn_vmess_sni', 'Vmess 专属 SNI'],
-     ['ws_cdn_vless_sni', 'Vless 专属 SNI'], ['ws_cdn_trojan_sni', 'Trojan 专属 SNI']
-    ].forEach(function (p) {
+    // 只在 sb 标签页、WS-CDN 真正启用且有勾选协议时校验：
+    //   否则关掉 WS-CDN / 切到 MTProxy 标签 / 隐藏字段里的旧值会一直报错
+    var active = currentTab() === 'sb' && val('ws-cdn-on') === 'on' && wsCdnAny();
+    var mode = val('ws-cdn-mode') || 'shared';
+    // 校验范围必须和 buildSb() 真正会下发的字段一致：
+    //   统一模式只下发共享 SNI；分开模式只下发已勾选协议的专属 SNI
+    var fields = [
+      ['ws_cdn_sni', '共享 CDN SNI', active && mode !== 'separate'],
+      ['ws_cdn_vmess_sni', 'Vmess 专属 SNI', active && mode === 'separate' && isChecked('ws-cdn-vmess')],
+      ['ws_cdn_vless_sni', 'Vless 专属 SNI', active && mode === 'separate' && isChecked('ws-cdn-vless')],
+      ['ws_cdn_trojan_sni', 'Trojan 专属 SNI', active && mode === 'separate' && isChecked('ws-cdn-trojan')]
+    ];
+    fields.forEach(function (p) {
       var el = $id(p[0]);
       if (!el) return;
-      if (!active) { el.classList.remove('err'); el.removeAttribute('title'); return; }
+      if (!p[2]) { el.classList.remove('err'); el.removeAttribute('title'); return; }
       var v = String(el.value).trim();
       if (!v) { el.classList.remove('err'); el.removeAttribute('title'); return; }
       var isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(v) || v.indexOf(':') >= 0;
@@ -1877,6 +1926,9 @@
     UI_ERRORS = [];
     syncMgFields();
     syncSniByPort();
+    // Argo / 订阅的显隐也必须在程序化回填（粘贴命令）后刷新，而不只在 change 事件里刷新
+    syncArgoPort();
+    syncNginx();
     syncSocks5();
     syncWsCdn();
     syncDirectHost();
@@ -1895,9 +1947,12 @@
     });
     $id('cmd').value = withWarn(currentTab() === 'sb' ? buildSb() : buildMtpNew(), warnList);
     LAST_GEN = $id('cmd').value;
-    var mo = $id('mg-out');
-    mo.value = withWarn(buildMg(), warnList);
-    autoGrow(mo);
+    // 隐藏标签页不生成/校验 mg 输出：否则 MTP 专属字段的错误会漏到 sb 标签页的横幅里
+    if (currentTab() === 'mtpnew') {
+      var mo = $id('mg-out');
+      mo.value = withWarn(buildMg(), warnList);
+      autoGrow(mo);
+    }
     if (conflicts.length) uiError('存在端口冲突：' + conflicts.join('；'));
     if (portBad.length) uiError(portBad.join('；'));
     if (s5req.length) uiError(s5req.join('；'));
@@ -1915,6 +1970,7 @@
   var NOTE_TIMER = null;
   var NOTE_ERR_UNTIL = 0;
   var NOTE_ERR_MSG = '';
+  var BLUR_PARSED_AT = 0;
   function flashNote(msg, isErr) {
     var el = $id('paste-note');
     if (!el) return;
@@ -1984,21 +2040,43 @@
   function parseCmdText(text) {
     var raw = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     var toks = tokenizeCmd(raw);
-    var env = {}, keys = [], words = [];
+    var env = {}, keys = [], words = [], fetchScript = '', fetchToken = '';
+    var hasContinuation = /\\\n/.test(raw);
     toks.forEach(function (t) {
       if (t && typeof t === 'object') { env[t.k.toUpperCase()] = t.v; keys.push(t.k); }
-      else if (t) words.push(t);
+      else if (t) {
+        if (t.indexOf('<(') === 0) {
+          if (!fetchToken) fetchToken = t;
+          if (!fetchScript) {
+            if (/mtp-new\.sh/.test(t)) fetchScript = 'mtpnew';
+            else if (/sb0*\.sh/.test(t)) fetchScript = 'sb';
+          }
+        }
+        words.push(t);
+      }
     });
     var tail = words.filter(function (w) {
       return w !== 'bash' && w !== 'sh' && w !== 'sudo' && w.indexOf('<(') !== 0 && w.indexOf('=') < 0;
     }).join(' ');
-    var script = '';
-    if (/mtp-new\.sh/.test(raw)) script = 'mtpnew';
-    else if (/sb0*\.sh/.test(raw)) script = 'sb';
+    var script = fetchScript;
+    if (!script) {
+      if (/mtp-new\.sh/.test(raw)) script = 'mtpnew';
+      else if (/sb0*\.sh/.test(raw)) script = 'sb';
+    }
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.INSTALL_MODE || env.SECRET || env.IP_MODE) ? 'mtpnew' : 'sb';
     }
-    return { env: env, keys: keys, tail: tail, script: script, raw: raw };
+    // 下载方式也从 bash <(...) 里反推，避免粘贴 wget 命令后又变回 curl
+    var dl = '';
+    if (fetchToken) {
+      if (/\bwget\b/.test(fetchToken)) dl = 'wget';
+      else if (/\bcurl\b/.test(fetchToken)) dl = 'curl';
+    }
+    // 有行尾反斜杠续行说明是「多行」命令；单行变量则用「单行」格式重生成
+    var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
+    // hasFetch：确实解析到 bash <(.../sb.sh 或 mtp-new.sh) 形式的脚本下载器。
+    // 管理动作（del/list/start/users 等）本身不带 KEY=...，但依然是可识别的完整命令。
+    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript, dl: dl, lineMode: lineMode, raw: raw };
   }
 
   var SB_FORM_IDS = ['hypt', 'vlrt', 'tupt', 'anypt', 'hy_sni', 'vl_sni', 'tu_sni', 'any_sni',
@@ -2021,7 +2099,7 @@
     SB_FORM_IDS.concat(MTP_FORM_IDS).forEach(function (id) {
       var el = $id(id);
       if (!el) return;
-      DEFAULTS[id] = { v: el.value, c: !!el.checked };
+      DEFAULTS[id] = { v: el.value, c: !!el.checked, a: el.getAttribute('data-auto') };
     });
   }
   function resetForm(tab) {
@@ -2030,6 +2108,7 @@
       if (!el || !d) return;
       if (el.type === 'checkbox' || el.type === 'radio') el.checked = d.c;
       else el.value = d.v;
+      if (d.a !== null) el.setAttribute('data-auto', d.a);
     });
   }
   function switchTab(t) {
@@ -2145,13 +2224,24 @@
     put('report-base', e.REPORT_BASE);
     put('report-token', e.REPORT_TOKEN);
     put('report-machine-auto', e.REPORT_MACHINE);
-    if (e.REPORT_EXCLUDE) {
-      var ex = e.REPORT_EXCLUDE.split(',').map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
-      document.querySelectorAll('.report-ex').forEach(function (c) {
-        c.checked = ex.indexOf(c.value) >= 0;
-        n++;
-      });
+    if (e.REPORT_MACHINE) {
+      // 命令里明确写死的机器名不应再被「自动跟随 name」覆盖
+      var rmEl = $id('report-machine-auto');
+      if (rmEl) rmEl.setAttribute('data-auto', '0');
     }
+    // 命令没有带 REPORT_EXCLUDE 时也要清空旧勾选，否则会把上一次表单的排除项带进重新生成的命令
+    var ex = (e.REPORT_EXCLUDE || '').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
+    var exMatched = 0;
+    document.querySelectorAll('.report-ex').forEach(function (c) {
+      c.checked = ex.indexOf(c.value) >= 0;
+      if (c.checked) exMatched++;
+    });
+    if (e.REPORT_EXCLUDE) n += exMatched;
+    ex.forEach(function (x) {
+      var found = false;
+      document.querySelectorAll('.report-ex').forEach(function (c) { if (c.value === x) found = true; });
+      if (!found) APPLY_FAIL.push('REPORT_EXCLUDE=' + x);
+    });
     if (p.tail) put('sb-tail', p.tail);
     return n;
   }
@@ -2210,13 +2300,15 @@
 
   function applyPastedCommand(text) {
     var p = parseCmdText(text);
-    if (!p || !p.keys.length) return false;
+    if (!p || (!p.keys.length && !p.hasFetch)) return false;
     var tab = p.script || 'sb';
     APPLY_FAIL = [];
     switchTab(tab);
     resetForm(tab);
     var n = tab === 'sb' ? applySb(p) : applyMtp(p);
     if (tab === 'mtpnew') syncMtpnMode();
+    if (p.dl) $id('dl').value = p.dl;
+    if (p.lineMode) $id('line-mode').value = p.lineMode;
     regen();
     var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，该版本下拉框没有这个值）' : '';
     var isMg = tab === 'mtpnew' && ['adduser', 'moduser', 'deluser', 'users', 'getuser'].indexOf(p.tail) >= 0;
@@ -2327,9 +2419,12 @@
       $id('cmd').value = LAST_GEN;
       flashNote('⚠️ 这段内容里没有可识别的 KEY=… 或 bash <(curl …)，已还原成当前设置生成的命令。', true);
     }
+    // 点了「反推回填」按钮会先触发 blur：记录一下，紧接着的 click 不要再去读剪贴板
+    BLUR_PARSED_AT = Date.now();
   });
   var parseBtn = $id('parse-now');
   if (parseBtn) parseBtn.addEventListener('click', function () {
+    if (Date.now() - BLUR_PARSED_AT < 700) { BLUR_PARSED_AT = 0; return; }
     var cur = ($id('cmd').value || '').trim();
     if (cur && cur !== LAST_GEN) {
       if (!applyPastedCommand(cur)) flashNote('⚠️ 框里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)），当前设置未改动。', true);
