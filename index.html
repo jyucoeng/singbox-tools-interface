@@ -1069,12 +1069,20 @@
   function isValidTelemtUser(v) { return /^[A-Za-z0-9_-]+$/.test(v); }
   // 与 sb.sh 的 _uuid_is_valid 一致：标准 UUID 或 32 位十六进制
   function isValidUuid(v) { return /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(v); }
-  // 与 sb.sh 的 is_valid_argo_token / JSON 凭据分支一致：
-  // 含 TunnelSecret 的 JSON 凭据直接放行；其余按 token 校验，拒绝空白与 " ' ` $ \ %
+  // 与 sb.sh 的 is_valid_argo_token / prepare_argo_credentials(JSON) 对齐：
+  //   含 TunnelSecret 的 JSON 凭据要求是完整合法 JSON，且 TunnelSecret / TunnelID 为非空字符串、TunnelID 字符合法；
+  //   其余按 token 校验，拒绝空白/控制字符与 " ' ` $ \ %
   function isValidArgoAuth(v) {
     if (!v) return false;
-    if (v.indexOf('TunnelSecret') >= 0) return true;
-    return !/[\s"'`$\\%]/.test(v);
+    if (v.indexOf('TunnelSecret') >= 0) {
+      var o;
+      try { o = JSON.parse(v); } catch (e) { return false; }
+      if (!o || typeof o !== 'object' || Object.prototype.toString.call(o) === '[object Array]') return false;
+      if (typeof o.TunnelSecret !== 'string' || !o.TunnelSecret) return false;
+      if (typeof o.TunnelID !== 'string' || !o.TunnelID) return false;
+      return /^[A-Za-z0-9._-]+$/.test(o.TunnelID);
+    }
+    return !/[\s"'`$\\%]/.test(v) && !/[\x00-\x1f\x7f]/.test(v);
   }
   function isValidIpv4(v) {
     if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(v)) return false;
@@ -1106,7 +1114,8 @@
     }
     if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
       if (!isValidIpv4(ip)) return false;
-      if (mask !== null && (!/^\d{1,2}$/.test(mask) || +mask > 32)) return false;
+      // 脚本用 bash 算术校验 IPv4 掩码，前导 0 会被当八进制（/08、/09 直接非法），这里统一拒绝前导 0
+      if (mask !== null && (!/^(?:0|[1-9]\d?)$/.test(mask) || +mask > 32)) return false;
       return true;
     }
     if (ip.indexOf(':') >= 0) {
@@ -1116,16 +1125,23 @@
     }
     return false;
   }
+  function socks5IpList(v) {
+    return String(v == null ? '' : v).split(/[\s,]+/).filter(function (x) { return !!x; });
+  }
   function invalidSocks5Ips(v) {
     var bad = [];
-    String(v == null ? '' : v).split(/[\s,]+/).forEach(function (x) {
-      if (x && !isValidCidr(x)) bad.push(x);
+    socks5IpList(v).forEach(function (x) {
+      if (!isValidCidr(x)) bad.push(x);
     });
     return bad;
   }
-  // 特殊出口 IP：与 sb.sh 的 strip_ip_brackets_all + is_valid_ip_strict 对齐，允许 IPv6 带 []
+  // 特殊出口 IP：与 sb.sh 的 strip_ip_brackets_all + is_valid_ip_strict 对齐，
+  // 只剥离成对的最外层 []（[[::1]] 也合法），不配对的括号（如 1.2.3.4]）不能当合法 IP
   function isValidIpValue(v) {
-    var s = String(v == null ? '' : v).trim().replace(/^\[|\]$/g, '');
+    var s = String(v == null ? '' : v).trim();
+    while (s.length >= 2 && s.charAt(0) === '[' && s.charAt(s.length - 1) === ']') {
+      s = s.slice(1, -1).trim();
+    }
     return isValidIpv4(s) || isValidIpv6(s);
   }
   // TELEMT_EXPIRE 格式校验：脚本接受 YYYY-MM-DD（当天 23:59:59）或 YYYY-MM-DD HH:MM:SS
@@ -1360,6 +1376,12 @@
     var v = val(id);
     if (v) envs.push([k, qv(v)]);
   }
+  // CF 优选域名/地址（argo_cf_host / ws_cdn_*_cf_host）：必须是合法域名或 IPv4/IPv6（IPv6 可带 []），
+  // 与 sb.sh is_valid_host_or_ip 一致；非法值由 checkCfHosts 提示，这里同步从命令里剔除
+  function strHostEnv(k, id, envs) {
+    var v = val(id);
+    if (v && isValidHostOrIp(v)) envs.push([k, qv(v)]);
+  }
   // WS-CDN 回源域名（SNI）必须是合法域名：校验会提示，这里同步从命令里剔除，避免把非法值带进命令
   function strSniEnv(k, id, envs) {
     var v = val(id);
@@ -1412,7 +1434,7 @@
         if (val('argo-mode') === 'separate') {
           ['vmess', 'vless', 'trojan'].forEach(function (p) {
             if (!isChecked('argo-' + p)) return;   // 未勾选的协议不写残留字段
-            strEnv('argo_' + p + '_cf_host', 'argo_' + p + '_cf_host', envs);
+            strHostEnv('argo_' + p + '_cf_host', 'argo_' + p + '_cf_host', envs);
             numEnv('argo_' + p + '_cf_pt', 'argo_' + p + '_cf_pt', envs);
           });
         }
@@ -1430,17 +1452,23 @@
           // 分开设置：只写各协议专属变量
           ['vmess', 'vless', 'trojan'].forEach(function (p) {
             if (!isChecked('ws-cdn-' + p)) return;   // 未勾选的协议不写残留字段
-            strEnv('ws_cdn_' + p + '_cf_host', 'ws_cdn_' + p + '_cf_host', envs);
+            strHostEnv('ws_cdn_' + p + '_cf_host', 'ws_cdn_' + p + '_cf_host', envs);
             strSniEnv('ws_cdn_' + p + '_sni', 'ws_cdn_' + p + '_sni', envs);
             numEnv('ws_cdn_' + p + '_cf_pt', 'ws_cdn_' + p + '_cf_pt', envs);
           });
         } else {
           // 统一设置：只写共享变量
-          strEnv('ws_cdn_cf_host', 'ws_cdn_cf_host', envs);
+          strHostEnv('ws_cdn_cf_host', 'ws_cdn_cf_host', envs);
           strSniEnv('ws_cdn_sni', 'ws_cdn_sni', envs);
           numEnv('ws_cdn_cf_pt', 'ws_cdn_cf_pt', envs);
         }
+      } else {
+        // 已启用但一个协议都没勾：显式下发空 ws_cdn，避免 ins 原地安装时脚本沿用旧的 ws_cdn 落盘配置
+        envs.push(['ws_cdn', "''"]);
       }
+    } else {
+      // 显式空值：ins 原地安装时关闭服务器上旧的 WS-CDN 落盘配置，避免界面显示不启用但脚本仍启用
+      envs.push(['ws_cdn', "''"]);
     }
     // Socks5
     numEnv('socks5pt', 'socks5pt', envs);
@@ -1449,7 +1477,7 @@
     if (val('socks5-on') === 'on') {
       var wlOn = val('socks5-wl') === 'on';
       var wlIpsRaw = val('socks5-ips');
-      if (wlOn && wlIpsRaw) {
+      if (wlOn) {
         var badIps = invalidSocks5Ips(wlIpsRaw);
         if (badIps.length) {
           return fieldErr('socks5-ips', 'Socks5 白名单 IP 列表包含非法项（' + badIps.join('、') + '）：仅支持 IPv4 / IPv6 及 CIDR，如 1.2.3.4、5.6.7.0/24');
@@ -1458,8 +1486,7 @@
       if (wlOn) {
         envs.push(['socks5_wl_flag', 'true']);
         // 显式下发（空列表也写成 ''）：脚本会把空白名单落盘，避免沿用服务器上旧的 socks5_ips 文件
-        var wlIps = wlIpsRaw ? wlIpsRaw.split(/[\s,]+/).filter(function (x) { return !!x; }).join(',') : '';
-        envs.push(['socks5_ips', qv(wlIps)]);
+        envs.push(['socks5_ips', qv(socks5IpList(wlIpsRaw).join(','))]);
       } else {
         // 显式 false + 空列表：覆盖安装/原地 ins 时关掉旧白名单并清掉旧 IP 文件，避免下次开启时复用
         envs.push(['socks5_wl_flag', 'false']);
@@ -1481,14 +1508,17 @@
       numEnv('argo_pt', 'argo_pt', envs);
       // argo_cf_host / argo_cf_pt：仅统一模式时收集（分开模式由各协议专属参数；空则回退脚本默认 saas.sin.fan）
       if (val('argo-mode') !== 'separate') {
-        strEnv('argo_cf_host', 'argo_cf_host', envs);
+        strHostEnv('argo_cf_host', 'argo_cf_host', envs);
         numEnv('argo_cf_pt', 'argo_cf_pt', envs);
       }
     }
     if (val('subscribe') === 'true') {
       envs.push(['subscribe', 'true']);
       numEnv('nginx_pt', 'nginx_pt', envs);
-      }
+    } else {
+      // 显式 false：ins 原地安装时关闭服务器上旧的订阅开关，避免界面显示关闭但脚本仍沿用旧配置
+      envs.push(['subscribe', 'false']);
+    }
     // 节点上报：只有 REPORT_FLAG=1 才自动上报；关闭时显式下发 0，覆盖服务器 submerge.conf 里旧的开启状态
     if (val('report-flag') === '1') {
       envs.push(['REPORT_FLAG', "'1'"]);
@@ -1721,8 +1751,8 @@
         clearWlErr();
         return ['已启用 Socks5 但端口为空：命令将缺少 socks5pt，Socks5 不会启用（请填写端口或点 🎲）'];
       }
-      // 白名单开启但 IP 为空：脚本会 return 0 跳过 iptables，端口实际对全网开放
-      if (val('socks5-wl') === 'on' && !val('socks5-ips')) {
+      // 白名单开启但归一化后没有有效 IP（空串、纯逗号/空格）：脚本会跳过 iptables，端口实际对全网开放
+      if (val('socks5-wl') === 'on' && !socks5IpList(val('socks5-ips')).length) {
         if (wlEl) {
           wlEl.classList.add('err');
           wlEl.setAttribute('title', '白名单已开启但 IP 列表为空：脚本不会下发 iptables 规则，socks5 端口对所有 IP 开放');
@@ -1751,14 +1781,19 @@
 
   function checkPortConflict() {
     if (currentTab() !== 'sb') return [];
-    // 未勾选任何 Argo 协议时隧道配置隐藏、argo_pt 不会下发，也不参与端口冲突检查
+    // Argo / WS-CDN 是否真正启用了协议（与 buildSb 下发的 argo / ws_cdn 列表一致）
     var argoActive = val('argo-on') === 'on' && argoAny();
+    var wsActive = val('ws-cdn-on') === 'on' && wsCdnAny();
     if (!argoActive) {
       var ap = $id('argo_pt');
       if (ap) { ap.classList.remove('err'); ap.removeAttribute('title'); }
     }
     var subscribeOn = val('subscribe') === 'true';
-    var ids = PORT_SB.filter(function (id) { return id !== 'argo_pt' || argoActive; });
+    // 与 sb.sh check_port_conflicts_or_exit 对齐：订阅 / Argo / WS-CDN 任一启用都需要 Nginx，
+    // 此时 argo_pt（默认 8001）与 nginx_pt（默认 8080）都会参与端口冲突检查，
+    // 即使 Argo 未启用或订阅关闭、对应输入框隐藏，也不能漏掉脚本实际使用的默认端口。
+    var needNginx = subscribeOn || argoActive || wsActive;
+    var ids = PORT_SB.filter(function (id) { return id !== 'argo_pt' || needNginx; });
     var groups = {};
     var vals = {};
     var effs = {};
@@ -1769,10 +1804,10 @@
       var eff = '';
       if (v && isValidPort(v)) {
         eff = v;
-      } else if (id === 'argo_pt' && argoActive) {
+      } else if (id === 'argo_pt' && needNginx) {
         // 非法值会被 numEnv 剔除，脚本回退到默认 8001
         eff = ARGO_DEFAULT_PORT;
-      } else if (id === 'nginx_pt' && subscribeOn) {
+      } else if (id === 'nginx_pt' && needNginx) {
         // 非法值会被 numEnv 剔除，脚本回退到默认 8080
         eff = NGINX_DEFAULT_PORT;
       }
@@ -1790,8 +1825,14 @@
         var others = groups[eff].filter(function (x) { return x !== id; })
                                 .map(function (x) { return PORT_LABELS[x] || x; }).join('、');
         var fallbackNote = '';
-        if (!v) fallbackNote = '（留空将使用默认 ' + eff + '）';
-        else if (!isValidPort(v)) fallbackNote = '（无效值已剔除，将使用默认 ' + eff + '）';
+        if (!v) {
+          var hiddenDefault = (id === 'argo_pt' && !argoActive) || (id === 'nginx_pt' && !subscribeOn);
+          fallbackNote = hiddenDefault
+            ? '（对应开关未启用时脚本仍会按默认 ' + eff + ' 参与端口检查）'
+            : '（留空将使用默认 ' + eff + '）';
+        } else if (!isValidPort(v)) {
+          fallbackNote = '（无效值已剔除，将使用默认 ' + eff + '）';
+        }
         el.setAttribute('title', '端口冲突：' + (PORT_LABELS[id] || id) + ' 与 ' + others +
           ' 使用了同一个端口 ' + eff + fallbackNote);
       } else if (!v || isValidPort(v)) {
@@ -1806,8 +1847,14 @@
         var usesDefault = groups[v].some(function (id) {
           return (id === 'argo_pt' || id === 'nginx_pt') && !isValidPort(vals[id]);
         });
+        var hiddenNames = groups[v].filter(function (id) {
+          return (id === 'argo_pt' && !argoActive) || (id === 'nginx_pt' && !subscribeOn);
+        }).map(function (id) { return PORT_LABELS[id] || id; });
+        var conflictNotes = [];
+        if (usesDefault) conflictNotes.push('留空或无效项将使用脚本默认端口');
+        if (hiddenNames.length) conflictNotes.push(hiddenNames.join('、') + ' 当前未显示，脚本仍会按默认端口 ' + v + ' 参与检查');
         msgs.push('端口 ' + v + ' 冲突：' + groups[v].map(function (x) { return PORT_LABELS[x] || x; }).join('、') +
-          ' 使用了同一个端口' + (usesDefault ? '（留空或无效项将使用脚本默认端口）' : ''));
+          ' 使用了同一个端口' + (conflictNotes.length ? '（' + conflictNotes.join('；') + '）' : ''));
       }
     });
     return msgs;
@@ -1991,6 +2038,48 @@
   // 对外域名（direct_host）合法域名校验：与 sb00.sh 的 is_valid_domain 一致（IPv4/IPv6/带路径/单标签 均拒绝，支持 xn-- punycode 后缀）
   function isDomain(v) {
     return /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,}|[xX][nN]--[a-zA-Z0-9-]{0,57}[a-zA-Z0-9])$/.test(v);
+  }
+  // CF 优选地址（argo_cf_host / ws_cdn_*_cf_host）：与 sb.sh 的 is_valid_host_or_ip 一致，
+  // 允许合法域名或 IPv4/IPv6（IPv6 可带 []），拒绝含空格/路径/端口的值
+  function isValidHostOrIp(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s || /\s/.test(s)) return false;
+    return isDomain(s) || isValidIpValue(s);
+  }
+  // CF 优选域名校验：只检查当前模式/当前协议真正会下发到命令的字段；非法值标红并从命令中剔除
+  function checkCfHosts() {
+    var bad = [];
+    if (currentTab() !== 'sb') return bad;
+    var argoActive = val('argo-on') === 'on' && argoAny();
+    var argoMode = val('argo-mode') || 'shared';
+    var wsActive = val('ws-cdn-on') === 'on' && wsCdnAny();
+    var wsMode = val('ws-cdn-mode') || 'shared';
+    var fields = [
+      ['argo_cf_host', 'Argo 共享 CF 优选域名', argoActive && argoMode !== 'separate'],
+      ['argo_vmess_cf_host', 'Vmess-Argo 专属 CF 优选域名', argoActive && argoMode === 'separate' && isChecked('argo-vmess')],
+      ['argo_vless_cf_host', 'Vless-Argo 专属 CF 优选域名', argoActive && argoMode === 'separate' && isChecked('argo-vless')],
+      ['argo_trojan_cf_host', 'Trojan-Argo 专属 CF 优选域名', argoActive && argoMode === 'separate' && isChecked('argo-trojan')],
+      ['ws_cdn_cf_host', 'WS-CDN 共享 CF 优选域名', wsActive && wsMode !== 'separate'],
+      ['ws_cdn_vmess_cf_host', 'Vmess-WS-CDN 专属 CF 优选域名', wsActive && wsMode === 'separate' && isChecked('ws-cdn-vmess')],
+      ['ws_cdn_vless_cf_host', 'Vless-WS-CDN 专属 CF 优选域名', wsActive && wsMode === 'separate' && isChecked('ws-cdn-vless')],
+      ['ws_cdn_trojan_cf_host', 'Trojan-WS-CDN 专属 CF 优选域名', wsActive && wsMode === 'separate' && isChecked('ws-cdn-trojan')]
+    ];
+    fields.forEach(function (p) {
+      var el = $id(p[0]);
+      if (!el) return;
+      if (!p[2]) { el.classList.remove('err'); el.removeAttribute('title'); return; }
+      var v = String(el.value).trim();
+      if (!v) { el.classList.remove('err'); el.removeAttribute('title'); return; }
+      if (!isValidHostOrIp(v)) {
+        el.classList.add('err');
+        el.setAttribute('title', p[1] + ' 必须是合法域名或 IPv4/IPv6 地址（不能含空格/路径/端口），已从命令中剔除');
+        bad.push(p[1] + ' 不合法（' + v + '）：必须是合法域名或 IPv4/IPv6 地址（不能含空格/路径/端口），已从命令中剔除');
+      } else {
+        el.classList.remove('err');
+        el.removeAttribute('title');
+      }
+    });
+    return bad;
   }
   // 直连协议 SNI 校验：只在对应端口为合法端口且 SNI 非空时校验；非法值标红并从命令中剔除
   function checkDirectSni() {
@@ -2221,9 +2310,21 @@
       msgs.push('已启用 Argo 但未勾选任何 Argo 协议：命令不会包含 argo 参数（请在 ② 勾选协议，或把「启用 Argo」设为不启用）');
     }
     if (val('ws-cdn-on') === 'on' && !wsCdnAny()) {
-      msgs.push('已启用 WS-CDN 但未勾选任何协议：命令不会包含 ws_cdn 参数（请在 ③ 勾选协议，或把「启用 WS-CDN」设为不启用）');
+      msgs.push('已启用 WS-CDN 但未勾选任何协议：命令不会启用 WS-CDN（ws_cdn 为空）（请在 ③ 勾选协议，或把「启用 WS-CDN」设为不启用）');
     }
     return msgs;
+  }
+  // sb.sh 的 ins/rep 要求至少启用一个协议（直连端口 / Socks5 / Argo / WS-CDN），否则脚本直接退出
+  function checkAnyProtocol() {
+    if (currentTab() !== 'sb') return [];
+    var tail = val('sb-tail') || 'rep';
+    if (SB_MGMT_TAILS.indexOf(tail) >= 0) return [];
+    var has = ['hypt', 'vlrt', 'tupt', 'anypt'].some(function (k) { return isValidPort(val(k)); });
+    if (!has && val('socks5-on') === 'on' && isValidPort(val('socks5pt'))) has = true;
+    if (!has && val('argo-on') === 'on' && argoAny()) has = true;
+    if (!has && val('ws-cdn-on') === 'on' && wsCdnAny()) has = true;
+    if (!has) return ['未启用任何协议：请至少填写一个直连协议端口，或启用 Socks5 / 勾选 Argo / WS-CDN 协议；否则脚本可能拒绝安装（提示至少设置一个协议变量）'];
+    return [];
   }
   // 固定隧道需要同时填写合法域名与合法 Token；缺失/非法时 buildSb() 不会下发 agn/agk（避免脚本中止安装）
   function checkArgoTunnel() {
@@ -2245,8 +2346,8 @@
       clearEl(agnEl);
     }
     if (!isValidArgoAuth(agkVal)) {
-      if (agkEl) { agkEl.classList.add('err'); agkEl.setAttribute('title', 'Argo 隧道 Token 含有不能写进服务配置的字符：空白、双引号、单引号、反引号、美元符、反斜杠、百分号'); }
-      bad.push('Argo 隧道 Token 含有非法字符（空白/引号/反引号/$/\\/%）：脚本会拒绝该 Token，已不下发 agn / agk');
+      if (agkEl) { agkEl.classList.add('err'); agkEl.setAttribute('title', 'Argo 隧道 Token 不合法：Token 不能含空白/引号/反引号/$/\\/%；JSON 凭据必须是含非空 TunnelSecret 与合法 TunnelID 的完整 JSON'); }
+      bad.push('Argo 隧道 Token 不合法（含非法字符，或 JSON 凭据缺少非空 TunnelSecret / 合法 TunnelID）：脚本会拒绝该 Token，已不下发 agn / agk');
     } else {
       clearEl(agkEl);
     }
@@ -2278,7 +2379,7 @@
     var isMgmt = tab === 'sb'
       ? SB_MGMT_TAILS.indexOf(val('sb-tail') || 'rep') >= 0
       : MTPN_MGMT_TAILS.indexOf(val('mtpn-tail') || 'rep') >= 0;
-    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], dhBad = [], sniBad = [], outBad = [], protoSel = [], argoTun = [];
+    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], cfHostBad = [], dhBad = [], sniBad = [], outBad = [], protoSel = [], argoTun = [], anyProto = [];
     if (isMgmt) {
       clearFormErrMarks();
     } else {
@@ -2288,15 +2389,17 @@
       ngReq = checkNginxRequired();
       rpReq = checkReportRequired();
       wsSni = checkWsCdnSni();
+      cfHostBad = checkCfHosts();
       dhBad = checkDirectHost();
       sniBad = checkDirectSni();
       outBad = checkOutIp();
       protoSel = checkArgoWsCdnSelection();
       argoTun = checkArgoTunnel();
+      anyProto = checkAnyProtocol();
     }
     var warnList = [];
     if (!isMgmt) {
-      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, dhBad, sniBad, outBad, protoSel, argoTun].forEach(function (arr) {
+      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, cfHostBad, dhBad, sniBad, outBad, protoSel, argoTun, anyProto].forEach(function (arr) {
         arr.forEach(function (c) { warnList.push(c); });
       });
     }
@@ -2316,11 +2419,13 @@
       if (ngReq.length) uiError(ngReq.join('；'));
       if (rpReq.length) uiError(rpReq.join('；'));
       if (wsSni.length) uiError(wsSni.join('；'));
+      if (cfHostBad.length) uiError(cfHostBad.join('；'));
       if (dhBad.length) uiError(dhBad.join('；'));
       if (sniBad.length) uiError(sniBad.join('；'));
       if (outBad.length) uiError(outBad.join('；'));
       if (protoSel.length) uiError(protoSel.join('；'));
       if (argoTun.length) uiError(argoTun.join('；'));
+      if (anyProto.length) uiError(anyProto.join('；'));
     }
     setGlobalErr(UI_ERRORS);
     renumberCards();
@@ -2629,7 +2734,14 @@
     if (fetchToken) {
       var dlToks = tokenizeCmd(fetchToken.indexOf('<(') === 0 ? fetchToken.slice(2, -1) : fetchToken)
         .filter(function (x) { return typeof x === 'string'; });
-      dl = firstDownloaderWord(lastCommand(dlToks));
+      // 进程替换里可能带管道（如 bash <(curl -Ls URL | tee /tmp/sb.sh)）：逐段找第一个下载器，
+      // 不能只看最后一段（最后一段可能是 tee / cat 之类，导致下载方式识别失败）
+      var dlFetchSegs = [[]];
+      dlToks.forEach(function (w) {
+        if (/^[;&|]+$/.test(w)) dlFetchSegs.push([]);
+        else dlFetchSegs[dlFetchSegs.length - 1].push(w);
+      });
+      for (var dfi = 0; dfi < dlFetchSegs.length && !dl; dfi++) dl = firstDownloaderWord(dlFetchSegs[dfi]);
     }
     if (!dl && words.length) {
       // 下载到本地再执行（curl -o /tmp/sb.sh URL && bash /tmp/sb.sh）时没有 fetchToken，从命令段里找下载器
@@ -2718,7 +2830,8 @@
   var SB_KNOWN_KEYS = {
     SOCKS5PT: 1, SOCKS5_USERNAME: 1, SOCKS5_PASSWORD: 1, SOCKS5_IPS: 1, SOCKS5_WL_FLAG: 1,
     DIRECT_HOST: 1, DIRECT_HOST_ON: 1, REPORT_FLAG: 1, REPORT_BASE: 1, REPORT_TOKEN: 1, REPORT_MACHINE: 1, REPORT_EXCLUDE: 1,
-    OS_TUNE_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
+    OS_TUNE_ON_INSTALL: 1, ALPINE_OPT_ON_INSTALL: 1, OS_TUNE: 1, TUNNEL_TYPE: 1, AGN: 1, AGK: 1, ARGO: 1, ARGO_MODE: 1, ARGO_CF_HOST: 1, ARGO_CF_PT: 1, ARGO_PT: 1,
+    CDN_HOST: 1, CDN_PT: 1,
     WS_CDN: 1, WS_CDN_MODE: 1, WS_CDN_CF_HOST: 1, WS_CDN_SNI: 1, WS_CDN_CF_PT: 1,
     HYPT: 1, VLRT: 1, TUPT: 1, ANYPT: 1, HY_SNI: 1, VL_SNI: 1, TU_SNI: 1, ANY_SNI: 1,
     UUID: 1, NAME: 1, IPPZ: 1, IPZZ: 1, OUT_IP: 1, REALITY_PRIVATE: 1, SUBSCRIBE: 1, NGINX_PT: 1
@@ -2769,18 +2882,19 @@
       if (dhoEl) { dhoEl.value = dhoOn ? 'on' : ''; n++; }
     }
     if (e.REPORT_FLAG !== undefined && isTrueVal(e.REPORT_FLAG)) put('report-flag', '1');
-    if (e.OS_TUNE_ON_INSTALL !== undefined) {
-      if (e.OS_TUNE_ON_INSTALL) put('os-tune-on', isTrueVal(e.OS_TUNE_ON_INSTALL) ? '' : '0');
-    } else if (e.OS_TUNE) {
-      put('os-tune-on', isTrueVal(e.OS_TUNE) ? '' : '0');
-    }
+    // 与 sb.sh 的取值优先级一致：OS_TUNE_ON_INSTALL > ALPINE_OPT_ON_INSTALL > OS_TUNE（旧界面）> 默认开启
+    var tuneRaw;
+    if (e.OS_TUNE_ON_INSTALL !== undefined && e.OS_TUNE_ON_INSTALL !== '') tuneRaw = e.OS_TUNE_ON_INSTALL;
+    else if (e.ALPINE_OPT_ON_INSTALL !== undefined && e.ALPINE_OPT_ON_INSTALL !== '') tuneRaw = e.ALPINE_OPT_ON_INSTALL;
+    else if (e.OS_TUNE !== undefined && e.OS_TUNE !== '') tuneRaw = e.OS_TUNE;
+    if (tuneRaw !== undefined) put('os-tune-on', isTrueVal(tuneRaw) ? '' : '0');
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
     var argoModeRaw = String(e.ARGO_MODE || '').trim().toLowerCase();
     var argoSepFields = !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
     // 显式 ARGO_MODE=shared 优先于「出现专属字段即推断 separate」，避免把统一模式命令误改成分开模式
     var argoSep = argoModeRaw === 'separate' || (argoModeRaw !== 'shared' && argoSepFields);
-    var argoMentioned = !!(argo.length || argoSep || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.AGN || e.AGK || e.ARGO_PT);
+    var argoMentioned = !!(argo.length || argoSep || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.CDN_HOST || e.CDN_PT || e.AGN || e.AGK || e.ARGO_PT);
     // 隧道类型：显式 TUNNEL_TYPE 优先；带 agn/agk 视为固定隧道；只出现 argo 参数（无 agn/agk）则生成时用的是临时隧道
     var tunnelType = String(e.TUNNEL_TYPE || '').trim().toLowerCase();
     if (tunnelType === 'tmp' || tunnelType === 'temporary' || tunnelType === 'temp') put('tunnel-type', 'tmp');
@@ -2795,8 +2909,9 @@
         if (e['ARGO_' + U + '_CF_HOST'] || e['ARGO_' + U + '_CF_PT']) on('argo-' + x, true);
       });
     }
-    put('argo_cf_host', e.ARGO_CF_HOST);
-    put('argo_cf_pt', e.ARGO_CF_PT);
+    // 兼容脚本旧变量名 cdn_host / cdn_pt：argo_cf_host / argo_cf_pt 优先
+    put('argo_cf_host', e.ARGO_CF_HOST || e.CDN_HOST);
+    put('argo_cf_pt', e.ARGO_CF_PT || e.CDN_PT);
     put('agn', e.AGN);
     put('agk', e.AGK);
     put('argo_pt', e.ARGO_PT);
@@ -2869,6 +2984,8 @@
     if (isTrueVal(e.REPORT_FLAG) || e.REPORT_EXCLUDE !== undefined) {
       document.querySelectorAll('.report-ex').forEach(function (c) { c.checked = false; });
       ex.forEach(function (x) {
+        // 与脚本 submerge_exclude_list 的别名归一化一致：hy2 / hy / hysteria 都指 hysteria2
+        if (x === 'hy2' || x === 'hy' || x === 'hysteria') x = 'hysteria2';
         var found = false;
         document.querySelectorAll('.report-ex').forEach(function (c) {
           // 脚本支持前缀写法（vless / trojan 等）：展开成对应的全部具体协议
@@ -2935,15 +3052,21 @@
       });
       return done();
     }
-    // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端
+    // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端，go / mtg / mtg-go 为 Go 后端
     var installMode = String(e.INSTALL_MODE || '').trim().toLowerCase();
     var telemtAlias = installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust';
-    var explicitGo = installMode === 'go';
-    // 没写 INSTALL_MODE（或写了非 go 值）但带了 Telemt 专属参数时，按 Telemt 安装命令回填，避免这些设置被静默丢弃
-    var hasTelemtInstallKeys = !!(e.TELEMT_USER !== undefined || e.TELEMT_QUOTA !== undefined || e.TELEMT_EXPIRE !== undefined ||
-      e.TELEMT_SPEED_UP !== undefined || e.TELEMT_SPEED_DOWN !== undefined || e.TELEMT_RESET_DAY !== undefined ||
-      e.TELEMT_SECRET !== undefined);
+    var explicitGo = installMode === 'go' || installMode === 'mtg' || installMode === 'mtg-go';
+    var installModeInvalid = !!installMode && !telemtAlias && !explicitGo;
+    // 没写 INSTALL_MODE（或写了非 go 值）但带了非空 Telemt 专属参数时，按 Telemt 安装命令回填，避免这些设置被静默丢弃
+    var hasTelemtInstallKeys = !!(e.TELEMT_USER || e.TELEMT_QUOTA || e.TELEMT_EXPIRE ||
+      e.TELEMT_SPEED_UP || e.TELEMT_SPEED_DOWN || e.TELEMT_RESET_DAY ||
+      e.TELEMT_SECRET);
     var mode = (telemtAlias || (!explicitGo && hasTelemtInstallKeys)) ? 'telemt' : 'go';
+    if (installModeInvalid) {
+      // 脚本会拒绝未知的 INSTALL_MODE：明确提示未匹配，而不是静默按某个模式回填
+      var badMode = 'INSTALL_MODE=' + installMode;
+      if (APPLY_FAIL.indexOf(badMode) < 0) APPLY_FAIL.push(badMode);
+    }
     put('mtpn-mode', mode);
     put('mtpn-port', e.PORT);
     put('mtpn-domain', e.DOMAIN);
