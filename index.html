@@ -3048,34 +3048,52 @@
     function scriptFromCommandText(text, requireStdout) {
       var isToks = Object.prototype.toString.call(text) === '[object Array]';
       var toks = isToks ? text.slice() : tokenizeCmd(String(text || '')).filter(function (x) { return typeof x === 'string'; });
-      var cmdSegs = [[]];
+      // 保留管道结构：进程替换的 stdout 取的是管道组最后一段的输出，
+      // 下载器/本地读取命令之后的段若把 stdout 重定向走或不再透传，进程替换里就拿不到脚本内容。
+      var groups = [], curGroup = [[]];
       toks.forEach(function (w) {
-        if (/^[;&|]+$/.test(w)) cmdSegs.push([]);
-        else cmdSegs[cmdSegs.length - 1].push(w);
+        if (w === '|') curGroup.push([]);
+        else if (/^[;&|]+$/.test(w)) { groups.push(curGroup); curGroup = [[]]; }
+        else curGroup[curGroup.length - 1].push(w);
       });
+      groups.push(curGroup);
+      function pipelinePassesThrough(g, si) {
+        for (var k = si + 1; k < g.length; k++) {
+          if (segHasStdoutRedirect(g[k])) return false;
+          var cw = segCommandWord(g[k]);
+          if (!cw || !PASS_FILTER_RE.test(wrapperName(cw))) return false;
+        }
+        return true;
+      }
       var sawDownloader = false;
-      for (var ci = 0; ci < cmdSegs.length; ci++) {
-        var seg = cmdSegs[ci];
-        var di = downloaderIndex(seg);
-        if (di < 0) continue;
-        sawDownloader = true;
-        var dname = wrapperName(seg[di]);
-        var urls = downloaderOperands(seg, di, dname);
-        for (var uj = 0; uj < urls.length; uj++) {
-          var ds = detectScript(urls[uj]);
-          if (!ds) continue;
-          if (!requireStdout || (!segHasStdoutRedirect(seg) && downloaderFeedsStdout(seg, di, dname))) return ds;
+      for (var gi = 0; gi < groups.length; gi++) {
+        var group = groups[gi];
+        for (var ci = 0; ci < group.length; ci++) {
+          var seg = group[ci];
+          var di = downloaderIndex(seg);
+          if (di < 0) continue;
+          sawDownloader = true;
+          var dname = wrapperName(seg[di]);
+          var urls = downloaderOperands(seg, di, dname);
+          for (var uj = 0; uj < urls.length; uj++) {
+            var ds = detectScript(urls[uj]);
+            if (!ds) continue;
+            if (!requireStdout || (!segHasStdoutRedirect(seg) && downloaderFeedsStdout(seg, di, dname) && pipelinePassesThrough(group, ci))) return ds;
+          }
         }
       }
       if (sawDownloader) return '';
       if (requireStdout) {
-        for (var fi = 0; fi < cmdSegs.length; fi++) {
-          var fseg = cmdSegs[fi];
-          if (segHasStdoutRedirect(fseg)) continue;
-          var cw = segCommandWord(fseg);
-          if (!cw || !LOCAL_SCRIPT_READER_RE.test(wrapperName(cw))) continue;
-          var fds = detectScript(fseg.join(' '));
-          if (fds) return fds;
+        for (var fi = 0; fi < groups.length; fi++) {
+          var fgroup = groups[fi];
+          for (var fsi = 0; fsi < fgroup.length; fsi++) {
+            var fseg = fgroup[fsi];
+            if (segHasStdoutRedirect(fseg)) continue;
+            var cw = segCommandWord(fseg);
+            if (!cw || !LOCAL_SCRIPT_READER_RE.test(wrapperName(cw))) continue;
+            var fds = detectScript(fseg.join(' '));
+            if (fds && pipelinePassesThrough(fgroup, fsi)) return fds;
+          }
         }
         return '';
       }
@@ -3108,6 +3126,7 @@
     // 从 shell 段往前看：紧邻的上游必须是下载器，或 tee/cat 等把 stdin 转给 stdout 的过滤器；
     // 中间隔了 echo 这类不读 stdin 的命令（curl URL | echo hi | bash）就不是下载器在喂脚本。
     function pipelineFeedsShell(g, si) {
+      var firstCmd = '', firstText = '';
       for (var k = si - 1; k >= 0; k--) {
         var s = g[k];
         // 该段若把 stdout 重定向走（> / >> / &> / 1> / >&2），管道里就收不到脚本内容；
@@ -3133,8 +3152,12 @@
         if (i >= s.length) return false;
         var cmd = wrapperName(s[i]);
         if (!PASS_FILTER_RE.test(cmd)) return false;
+        firstCmd = cmd;
+        if (k === 0) firstText = s.join(' ');
       }
-      return false;
+      // 上游没有下载器时，允许从本地脚本文件读取并经透传过滤器喂给 shell（如 cat /root/sb.sh | bash）；
+      // 起始命令必须是真正读取本地文件输出到 stdout 的文本过滤命令，且路径里能识别出 sb.sh / mtp-new.sh。
+      return LOCAL_SCRIPT_READER_RE.test(firstCmd) && !!detectScript(firstText);
     }
     var pipeRest = null, pipeCmd = -1;
     var cmdBase = 0;
@@ -3183,7 +3206,7 @@
       }
       cmdBase += group.length;
     }
-    var localScriptWord = '';
+    var localScriptWord = '', localScriptDl = '';
     var script = fetchScript;
     if (!script && pipeRest === null) {
       // 只把真正被执行的本地脚本路径当作脚本来源；环境变量值、注释、URL 和下载命令的 -o 输出路径都不算
@@ -3381,12 +3404,12 @@
           // 或 curl URL/sb.sh | tee /tmp/x.sh && bash /tmp/x.sh），
           // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
           var fromDownload = false;
-          for (var dgi = 0; dgi < groups.length && !fromDownload; dgi++) {
-            // 只有脚本调用之前已经执行的下载命令才可能产出这个本地文件
-            if (dgi > lgi) break;
+          // 按执行顺序从后往前找：同一文件被多个下载命令覆盖时，最后执行的那个决定文件内容
+          for (var dgi = lgi; dgi >= 0 && !fromDownload; dgi--) {
             var dg = groups[dgi];
-            for (var dsi = 0; dsi < dg.length; dsi++) {
-              if (dgi === lgi && dsi >= lsi2) break;
+            // 只有脚本调用之前已经执行的下载命令才可能产出这个本地文件
+            var dEnd = dgi === lgi ? lsi2 : dg.length;
+            for (var dsi = dEnd - 1; dsi >= 0; dsi--) {
               var ldi = downloaderIndex(dg[dsi]);
               if (ldi < 0) continue;
               var dname = wrapperName(dg[dsi][ldi]);
@@ -3404,8 +3427,8 @@
               if (!matched) continue;
               fromDownload = true;
               script = scriptFromCommandText(dg[dsi]);
-              if (script) { localScriptWord = lw; }
-              else { localScriptWord = ''; hasFetchToken = true; }
+              if (script) { localScriptWord = lw; localScriptDl = dname; }
+              else { localScriptWord = ''; localScriptDl = ''; hasFetchToken = true; }
               break;
             }
           }
@@ -3569,14 +3592,10 @@
       });
       for (var dfi = 0; dfi < dlFetchSegs.length && !dl; dfi++) dl = firstDownloaderWord(dlFetchSegs[dfi]);
     }
-    if (!dl && words.length) {
-      // 下载到本地再执行（curl -o /tmp/sb.sh URL && bash /tmp/sb.sh）时没有 fetchToken，从命令段里找下载器
-      var dlSegs = [[]];
-      words.forEach(function (w) {
-        if (/^[;&|]+$/.test(w)) dlSegs.push([]);
-        else dlSegs[dlSegs.length - 1].push(w);
-      });
-      for (var di = 0; di < dlSegs.length && !dl; di++) dl = firstDownloaderWord(dlSegs[di]);
+    if (!dl && localScriptDl) {
+      // 本地脚本由下载命令产出时，下载方式取真正产出该文件的下载命令；
+      // 不能从整条命令里随便找下载器（脚本之后或无关命令里的 curl/wget 不应覆盖下载方式）
+      dl = localScriptDl;
     }
     // 有行尾反斜杠续行说明是「多行」命令；单行变量则用「单行」格式重生成
     var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
