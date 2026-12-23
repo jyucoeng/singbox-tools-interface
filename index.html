@@ -1859,6 +1859,9 @@
         // 只有端口本身合法时才清红：非法端口的标红由 checkPortRange 负责
         el.classList.remove('err');
         el.removeAttribute('title');
+      } else if ((el.getAttribute('title') || '').indexOf('端口冲突') === 0) {
+        // 非法端口已不再冲突：清掉上一次的冲突标题，避免 checkPortRange 把旧冲突文案继续拼进去
+        el.removeAttribute('title');
       }
     });
     var msgs = [];
@@ -1906,7 +1909,11 @@
         return;
       }
       el.classList.add('err');
-      el.setAttribute('title', '端口必须是 1-65535 的整数');
+      // 同一字段同时存在端口冲突（按默认端口参与检查）与范围错误时，两个标题都要保留，
+      // 不能直接覆盖掉 checkPortConflict 写好的冲突说明
+      var rangeTitle = '端口必须是 1-65535 的整数';
+      var prevTitle = el.getAttribute('title') || '';
+      el.setAttribute('title', prevTitle.indexOf('端口冲突') === 0 ? prevTitle + '；' + rangeTitle : rangeTitle);
       bad.push((PORT_LABELS[id] || (id === 'mtpn-port' ? 'MTProxy 监听端口' : id)) + ' 不是合法端口（' + v + '）：必须是 1-65535 的整数，已从命令中剔除');
     });
     return bad;
@@ -2546,7 +2553,13 @@
       // 与词法循环里的 /\s/ 保持同一口径：NBSP、全角空格、BOM 等也在这里跳过，
       // 否则词循环遇到它们会立即 break 而 i 不前进，造成死循环卡死页面
       if (c === '\n' || c === '\r') {
-        // 未转义的换行是命令分隔符：新行重新从命令开头计
+        // 未转义的换行是命令分隔符：新行重新从命令开头计。
+        // 要像 ; 一样保留分隔 token：否则 "cd /tmp\nbash <(curl …) rep" 会把 cd /tmp 拼进尾部动作
+        // 而被拒绝，"bash <(curl …)\nrep" 又会被误当成带 rep 的安装命令，尾部多行命令同理。
+        // 但 | / && / || 后面的换行在 shell 里是续行，不能插分隔符（否则跨行管道会被截断）。
+        var prevTok = out.length ? out[out.length - 1] : '';
+        var prevStr = typeof prevTok === 'string' ? prevTok : '';
+        if (out.length && !/^(?:\||&&|\|\|)$/.test(prevStr) && !/^[;&|]+$/.test(prevStr)) out.push(';');
         atCmdStart = true; cmdWord = ''; redirPending = false; wrapperArgPending = false;
         i++; continue;
       }
@@ -2694,7 +2707,7 @@
   function parseCmdText(text) {
     var raw = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     var toks = tokenizeCmd(raw);
-    var env = {}, keys = [], words = [], fetchTokens = [], fetchScript = '', fetchToken = '', hasFetchToken = false;
+    var env = {}, keys = [], words = [], fetchTokens = [], fetchScript = '', fetchToken = '', scriptFetchToken = '', hasFetchToken = false;
     var hasContinuation = /\\\n/.test(raw);
     // sawShell：命令里出现了 shell 调用；shellC：shell 用了 -c（后跟命令字符串，不是脚本路径/尾部动作）
     var sawShell = false, shellC = false;
@@ -2923,7 +2936,15 @@
       return sawDownloader ? '' : detectScript(isToks ? toks.join(' ') : text);
     }
     fetchTokens.forEach(function (t) {
-      if (!fetchScript) fetchScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
+      if (fetchScript) return;
+      var innerScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
+      if (innerScript) {
+        fetchScript = innerScript;
+        // 记住真正识别出脚本的那个进程替换 token：下载方式识别与尾部动作定位都应以它为准，
+        // 避免命令里前面无关的 <(…) 抢走 fetchToken。
+        scriptFetchToken = t;
+        fetchToken = t;
+      }
     });
     // 支持任意管道写法（curl -Ls URL | tee /tmp/sb.sh | bash -s -- rep）：
     // 先按 shell 控制符（; && || &）切成「管道组」，组内再按 | 分段。
@@ -3036,10 +3057,14 @@
         }
         return false;
       }
-      for (var lgi = 0; lgi < groups.length && !script; lgi++) {
+      var stopLocalSearch = false;
+      for (var lgi = 0; lgi < groups.length && !script && !stopLocalSearch; lgi++) {
         for (var lsi2 = 0; lsi2 < groups[lgi].length && !script; lsi2++) {
+          // localScriptInSeg 会顺带记录 shell -c / 出现过 shell；前面无关命令段里的这些标记
+          // 不能算到真正执行 sb.sh / mtp-new.sh 的那一段头上（如 bash -c 'x' && bash /root/sb.sh rep）。
+          var prevShellC = shellC, prevSawShell = sawShell;
           var lw = localScriptInSeg(groups[lgi][lsi2]);
-          if (!lw) continue;
+          if (!lw) { shellC = prevShellC; sawShell = prevSawShell; continue; }
           // 本地路径若来自下载命令的输出（如 curl -o /tmp/x.sh URL/sb.sh && bash /tmp/x.sh，
           // 或 curl URL/sb.sh | tee /tmp/x.sh && bash /tmp/x.sh），
           // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
@@ -3057,13 +3082,51 @@
               break;
             }
           }
-          if (fromDownload) break;
+          if (fromDownload) {
+            if (!script) {
+              // 下载来源不是 sb.sh / mtp-new.sh：停止查找，交由 hasFetchToken 拒绝
+              shellC = prevShellC; sawShell = prevSawShell;
+              stopLocalSearch = true;
+            }
+            break;
+          }
           var ds = detectScript(lw);
           if (ds) { localScriptWord = lw; script = ds; }
+          else { shellC = prevShellC; sawShell = prevSawShell; }
         }
       }
     }
+    // 尾部动作只从真正执行脚本的那一段命令里取：前面无关命令段（如 bash -c 'echo' &&
+    // 或 bash /tmp/pre.sh &&）里的 shell 调用/参数不能被当成脚本调用或尾部动作。
     var tailWords = pipeRest !== null ? pipeRest : words;
+    if (pipeRest === null) {
+      var sourceSegStart = -1;
+      if (scriptFetchToken) {
+        for (var twi = 0; twi < words.length; twi++) {
+          if (words[twi] === scriptFetchToken) {
+            var tst = twi;
+            while (tst > 0 && !/^[;&|]+$/.test(words[tst - 1])) tst--;
+            sourceSegStart = tst;
+            break;
+          }
+        }
+      } else if (localScriptWord) {
+        var segStart2 = 0;
+        for (var twj = 0; twj <= words.length; twj++) {
+          if (twj === words.length || /^[;&|]+$/.test(words[twj])) {
+            var segSlice = words.slice(segStart2, twj);
+            if (segSlice.length) {
+              var savedC = shellC, savedShell = sawShell;
+              var lwSeg = localScriptInSeg(segSlice);
+              shellC = savedC; sawShell = savedShell;
+              if (lwSeg === localScriptWord) { sourceSegStart = segStart2; break; }
+            }
+            segStart2 = twj + 1;
+          }
+        }
+      }
+      if (sourceSegStart > 0) tailWords = words.slice(sourceSegStart);
+    }
     var tailParts = [];
     var wrapperOpt = false;
     // 管道写法里 shell 及其前面的选项已在上面解析，剩余 token 默认处于 shell 之后
