@@ -3574,6 +3574,22 @@
         }
         if (ri < seg.length && isShellWord(seg[ri])) {
           sawShell = true;
+          var rest = seg.slice(ri + 1);
+          var pipeHasS = false, pipeEndOpts = false;
+          while (rest.length && !pipeEndOpts && isShellOpt(rest[0])) {
+            var pOpt = rest[0];
+            // -- 结束 shell 选项解析，后面以 - 开头的词是脚本操作数/位置参数，不能当 shell 选项吞掉
+            if (pOpt === '--') { rest.shift(); pipeEndOpts = true; break; }
+            var pHasC = shellOptHasC(pOpt);
+            if (pHasC) shellC = true;
+            if (shellOptHasS(pOpt)) pipeHasS = true;
+            var shellNeedArg = shellOptNeedsArg(pOpt) || pHasC;
+            rest.shift();
+            if (shellNeedArg && rest.length) rest.shift();
+          }
+          // 管道喂脚本时，bash 会把第一个非选项操作数当脚本文件执行，而不是从 stdin 读脚本；
+          // 只有 -s 才会从 stdin 读脚本并把操作数当位置参数。没有 -s 却有操作数时不能按管道脚本回填。
+          if (!shellC && rest.length && !pipeHasS) continue;
           var joinedLeft = before.map(function (s) { return s.join(' '); }).join(' | ');
           var fetchCmd = '';
           var fetchCmdToks = null;
@@ -3592,18 +3608,8 @@
             fetchScript = scriptFromCommandText(fetchCmdToks || fetchCmd || joinedLeft);
             if (fetchScript) fetchScriptDl = scriptDl;
           }
-          pipeRest = seg.slice(ri + 1);
+          pipeRest = rest;
           pipeCmd = cmdBase + si;
-          while (pipeRest.length && isShellOpt(pipeRest[0])) {
-            var pOpt = pipeRest[0];
-            // -- 结束 shell 选项解析，后面以 - 开头的词是脚本位置参数，不能当 shell 选项吞掉
-            if (pOpt === '--') { pipeRest.shift(); break; }
-            var pHasC = shellOptHasC(pOpt);
-            if (pHasC) shellC = true;
-            var shellNeedArg = shellOptNeedsArg(pOpt) || pHasC;
-            pipeRest.shift();
-            if (shellNeedArg && pipeRest.length) pipeRest.shift();
-          }
         }
       }
       cmdBase += group.length;
