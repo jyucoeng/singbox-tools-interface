@@ -1127,8 +1127,9 @@
     }
     if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
       if (!isValidIpv4(ip)) return false;
-      // 脚本用 bash 算术校验 IPv4 掩码，前导 0 会被当八进制（/08、/09 直接非法），这里统一拒绝前导 0
-      if (mask !== null && (!/^(?:0|[1-9]\d?)$/.test(mask) || +mask > 32)) return false;
+      // 与 sb.sh 的 is_valid_cidr 一致：IPv4 掩码正则是 1-2 位数字，再用十进制比较 0-32，
+      // 所以 /08、/00 这类带前导 0 的 1-2 位掩码脚本接受；3 位（/008）脚本不匹配正则，这里同样拒绝
+      if (mask !== null && (!/^\d{1,2}$/.test(mask) || +mask > 32)) return false;
       return true;
     }
     if (ip.indexOf(':') >= 0) {
@@ -2644,6 +2645,8 @@
     var toks = tokenizeCmd(raw);
     var env = {}, keys = [], words = [], fetchTokens = [], fetchScript = '', fetchToken = '', hasFetchToken = false;
     var hasContinuation = /\\\n/.test(raw);
+    // sawShell：命令里出现了 shell 调用；shellC：shell 用了 -c（后跟命令字符串，不是脚本路径/尾部动作）
+    var sawShell = false, shellC = false;
     toks.forEach(function (t) {
       if (t && typeof t === 'object') { env[t.k.toUpperCase()] = t.v; keys.push(t.k); }
       else if (t) {
@@ -2670,6 +2673,19 @@
       return false;
     }
     function shellOptNeedsArg(w) { return /^[-+][A-Za-z]*[oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
+    // 短选项簇里是否含 -c（命令字符串）/-s（从标准输入读脚本）；遇到 o/O 后同簇字符属于选项名
+    function shellOptHasFlag(w, flag) {
+      var m = /^-([A-Za-z]+)$/.exec(w);
+      if (!m) return false;
+      for (var k = 0; k < m[1].length; k++) {
+        var ch = m[1].charAt(k);
+        if (ch === flag) return true;
+        if (ch === 'o' || ch === 'O') return false;
+      }
+      return false;
+    }
+    function shellOptHasC(w) { return shellOptHasFlag(w, 'c'); }
+    function shellOptHasS(w) { return shellOptHasFlag(w, 's'); }
     function isDownloaderWord(w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); }
     // 找出当前命令段里真正被执行的本地脚本路径（bash /root/sb.sh、source /root/sb.sh、/root/sb.sh）：
     // 跳过包装词/shell 选项；下载命令的 -o 输出路径（curl -o /tmp/sb.sh URL）不是脚本调用。
@@ -2689,8 +2705,12 @@
       }
       if (i >= seg.length) return '';
       if (isShellWord(seg[i])) {
+        sawShell = true;
         i++;
         while (i < seg.length && isShellOpt(seg[i])) {
+          // -c 后面是命令字符串、-s 从标准输入读脚本：后面的操作数都不是脚本文件路径
+          if (shellOptHasC(seg[i])) { shellC = true; return ''; }
+          if (shellOptHasS(seg[i])) return '';
           var shellNeed = shellOptNeedsArg(seg[i]);
           i++;
           if (shellNeed && i < seg.length) i++;
@@ -2783,6 +2803,7 @@
           }
         }
         if (ri < seg.length && isShellWord(seg[ri])) {
+          sawShell = true;
           var joinedLeft = before.map(function (s) { return s.join(' '); }).join(' | ');
           var fetchCmd = '';
           before.forEach(function (s) {
@@ -2794,7 +2815,10 @@
           fetchScript = scriptFromCommandText(fetchCmd || joinedLeft);
           pipeRest = seg.slice(ri + 1);
           while (pipeRest.length && isShellOpt(pipeRest[0])) {
-            var shellNeedArg = shellOptNeedsArg(pipeRest[0]);
+            var pOpt = pipeRest[0];
+            var pHasC = shellOptHasC(pOpt);
+            if (pHasC) shellC = true;
+            var shellNeedArg = shellOptNeedsArg(pOpt) || pHasC;
             pipeRest.shift();
             if (shellNeedArg && pipeRest.length) pipeRest.shift();
           }
@@ -2840,12 +2864,13 @@
     tailWords.forEach(function (w) {
       if (done) return;
       if (skipNext) { skipNext = false; return; }
-      if (isWrapperWord(w)) { wrapper = wrapperName(w); wrapperOpt = true; shellOpt = false; return; }
+      // 已定位到脚本调用后，后面的词都按尾部参数处理，不能再把 time/env/bash 等当包装词/shell 吞掉
+      if (!sawInvocation && isWrapperWord(w)) { wrapper = wrapperName(w); wrapperOpt = true; shellOpt = false; return; }
       if (wrapperOpt && isWrapperOpt(w)) {
         if (wrapperOptNeedsArg(wrapper, w)) skipNext = true;
         return;
       }
-      if (isShellWord(w)) { wrapperOpt = false; shellOpt = true; sawInvocation = true; atCmdStart = false; return; }
+      if (!sawInvocation && isShellWord(w)) { sawShell = true; wrapperOpt = false; shellOpt = true; sawInvocation = true; atCmdStart = false; return; }
       // 直接执行本地脚本（如 bash /root/sb.sh rep）时脚本路径本身不算尾部动作；
       // 但下载命令里的 -o /tmp/sb.sh 这类参数不是脚本调用，只有处于命令开头或 shell 之后才算
       if (localScriptWord && w === localScriptWord && (shellOpt || atCmdStart)) {
@@ -2854,6 +2879,8 @@
       // 本地脚本写法里 shell 自身选项（如 bash -x /root/sb.sh rep）出现在脚本路径前，需跳过；
       // 带参数的选项（-o pipefail / +o pipefail / --rcfile FILE）连参数一起跳过
       if (shellOpt && isShellOpt(w)) {
+        // -c 后跟命令字符串：不是脚本路径也不是尾部动作，界面无法确认内部实际执行内容
+        if (shellOptHasC(w)) { shellC = true; skipNext = true; return; }
         if (shellOptNeedsArg(w)) skipNext = true;
         return;
       }
@@ -2874,7 +2901,7 @@
       }
       // 进程替换 <(curl ...) 是 bash 的参数，不能打断 shell 选项的识别（如 bash <(...) -s -- rep）
       if (w.indexOf('<(') === 0) return;
-      if (w.indexOf('=') >= 0) {
+      if (!sawInvocation && w.indexOf('=') >= 0) {
         wrapperOpt = false;
         shellOpt = false;
         return;
@@ -2920,7 +2947,7 @@
     var lineMode = hasContinuation ? 'multi' : (keys.length ? 'one' : '');
     // hasFetch：确实解析到脚本下载器（bash <(.../sb.sh)、curl|bash 或本地 sb.sh/mtp-new.sh 路径）。
     // 管理动作（del/list/start/users 等）本身不带 KEY=...，但依然是可识别的完整命令。
-    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript || !!localScriptWord, hasFetchToken: hasFetchToken, dl: dl, lineMode: lineMode, raw: raw };
+    return { env: env, keys: keys, tail: tail, script: script, hasFetch: !!fetchScript || !!localScriptWord, hasFetchToken: hasFetchToken, dl: dl, lineMode: lineMode, raw: raw, sawShell: sawShell, shellC: shellC };
   }
 
   var SB_FORM_IDS = ['hypt', 'vlrt', 'tupt', 'anypt', 'hy_sni', 'vl_sni', 'tu_sni', 'any_sni',
@@ -3185,9 +3212,12 @@
     }
     if (e.REPORT_EXCLUDE) n += exMatched;
     if (p.tail) put('sb-tail', p.tail);
-    // 命令里有、但界面不认识的变量：明确报未匹配，避免静默丢弃
+    // 命令里有、但界面不认识的变量：明确报未匹配，避免静默丢弃。
+    // 例外：VLESS 伪装端口 vl_sni_pt 界面没有输入框，脚本默认 443；sb cmd full 记录里总会带上默认值 443，
+    // 生成命令省略它即用默认 443，因此默认值视为已匹配，非 443 的自定义值仍按未匹配提示
     p.keys.forEach(function (k) {
       var K = String(k).toUpperCase();
+      if (K === 'VL_SNI_PT' && String(e.VL_SNI_PT == null ? '' : e.VL_SNI_PT).trim() === '443') return;
       if (!KNOWN[K] && APPLY_FAIL.indexOf(K) < 0) APPLY_FAIL.push(K);
     });
     return n;
@@ -3299,8 +3329,16 @@
     PARSE_ERR = '';
     var p = parseCmdText(text);
     if (!p) return false;
+    if (p.shellC) {
+      PARSE_ERR = '⚠️ 命令用 shell -c 执行命令字符串（如 bash -c …）：界面无法确认内部实际执行的脚本与动作，请直接粘贴内层执行的命令，当前设置未改动。';
+      return false;
+    }
     if (p.hasFetchToken && !p.hasFetch) {
       PARSE_ERR = '⚠️ 命令里的脚本地址不是 sb.sh / mtp-new.sh：无法识别要回填到哪个脚本，当前设置未改动。';
+      return false;
+    }
+    if (p.sawShell && !p.hasFetch) {
+      PARSE_ERR = '⚠️ 命令调用了 shell（bash / sh / zsh / source）但没有识别到 sb.sh / mtp-new.sh 脚本来源（例如 bash -s 缺少管道/进程替换）：无法回填，当前设置未改动。';
       return false;
     }
     if (!p.keys.length && !p.hasFetch) return false;
