@@ -2503,10 +2503,26 @@
   // 把一条命令拆成 token：KEY='v' / KEY="v" / KEY=v / <(curl ...) / 裸词
   function tokenizeCmd(src) {
     var out = [], i = 0, n = src.length, c, m, v, w, start, depth;
+    // shell 只在「命令开头」或 env/export/sudo/time 之后把 KEY=VALUE 当环境变量赋值；
+    // 其他位置（如 curl --data foo=bar、bash script rep NAME=foo）里的 KEY=VALUE 是普通参数，
+    // 不能吞成环境变量，否则会打乱下载器选项参数解析并误改表单。
+    var atCmdStart = true, cmdWord = '', redirPending = false;
+    function isRedirToken(x) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)/.test(x); }
+    function isRedirOpOnly(x) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(x); }
+    function noteWord(x) {
+      if (redirPending) { redirPending = false; return; }
+      if (isRedirToken(x)) { if (isRedirOpOnly(x)) redirPending = true; return; }
+      if (atCmdStart) { atCmdStart = false; cmdWord = x; }
+    }
     while (i < n) {
       c = src.charAt(i);
       // 与词法循环里的 /\s/ 保持同一口径：NBSP、全角空格、BOM 等也在这里跳过，
       // 否则词循环遇到它们会立即 break 而 i 不前进，造成死循环卡死页面
+      if (c === '\n' || c === '\r') {
+        // 未转义的换行是命令分隔符：新行重新从命令开头计
+        atCmdStart = true; cmdWord = ''; redirPending = false;
+        i++; continue;
+      }
       if (/\s/.test(c)) { i++; continue; }
       if (c === '\\') {
         // 行尾反斜杠续行直接跳过；其余反斜杠转义交给普通词解析（如 list\ key）
@@ -2516,10 +2532,11 @@
       }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
       if (c === ';' || c === '|' || (c === '&' && src.charAt(i + 1) !== '>')) {
-        if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; continue; }
+        if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; atCmdStart = true; cmdWord = ''; redirPending = false; continue; }
         start = i;
         while (i < n && src.charAt(i) === c) i++;
         out.push(src.slice(start, i));
+        atCmdStart = true; cmdWord = ''; redirPending = false;
         continue;
       }
       if (c === '<' && src.charAt(i + 1) === '(') {
@@ -2534,9 +2551,11 @@
           i++;
         }
         out.push(src.slice(start, i));
+        if (atCmdStart) { atCmdStart = false; cmdWord = ''; }
         continue;
       }
-      m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(src.slice(i, i + 96));
+      m = (atCmdStart || /^(?:env|export|sudo|time)$/.test(cmdWord))
+        ? /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(src.slice(i, i + 96)) : null;
       if (m) {
         i += m[0].length; v = '';
         // 按 shell 赋值语法读取整段值：单/双引号与裸字符可以拼接（如 NAME='a''b'），
@@ -2622,8 +2641,9 @@
         }
         w += c; i++;
       }
-      if (splitRedir) { out.push(w); continue; }
+      if (splitRedir) { out.push(w); if (w) noteWord(w); continue; }
       out.push(w);
+      if (w) noteWord(w);
     }
     return out;
   }
@@ -2873,18 +2893,49 @@
       if (!fetchScript) fetchScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
     });
     // 支持任意管道写法（curl -Ls URL | tee /tmp/sb.sh | bash -s -- rep）：
-    // 按 | 分段，找 shell 段，要求它前面某段是 curl/wget 下载命令
-    var segs = [[]];
+    // 先按 shell 控制符（; && || &）切成「管道组」，组内再按 | 分段。
+    // 只有同一管道组里、下载器之后的 shell 段才真正由该下载器喂入脚本；
+    // 不能跨 ; / && / || / & 把前面无关的下载器算进来（如 curl URL | tee x; echo hi | bash）。
+    var groups = [];
+    var curGroup = [[]];
     words.forEach(function (w) {
-      if (w === '|') segs.push([]);
-      else segs[segs.length - 1].push(w);
+      if (w === '|') curGroup.push([]);
+      else if (/^[;&|]+$/.test(w)) { groups.push(curGroup); curGroup = [[]]; }
+      else curGroup[curGroup.length - 1].push(w);
     });
+    groups.push(curGroup);
+    // 从 shell 段往前看：紧邻的上游必须是下载器，或 tee/cat 等把 stdin 转给 stdout 的过滤器；
+    // 中间隔了 echo 这类不读 stdin 的命令（curl URL | echo hi | bash）就不是下载器在喂脚本。
+    function pipelineFeedsShell(g, si) {
+      for (var k = si - 1; k >= 0; k--) {
+        var s = g[k];
+        if (segHasDownloader(lastCommand(s))) return true;
+        // 该段若把 stdout 重定向走（> / >> / &> / 1> / >&2），管道里就收不到脚本内容
+        if (s.some(function (x) { return /^(?:&|1)?>>?/.test(x); })) return false;
+        var i = skipLeadingRedirects(s, 0);
+        while (i < s.length && isWrapperWord(s[i])) {
+          var wn = wrapperName(s[i]);
+          i++;
+          while (i < s.length && isWrapperOpt(s[i])) {
+            var need = wrapperOptNeedsArg(wn, s[i]);
+            i++;
+            if (need && i < s.length) i++;
+          }
+          i = skipLeadingRedirects(s, i);
+        }
+        if (i >= s.length) return false;
+        var cmd = wrapperName(s[i]);
+        if (!/^(?:tee|cat|dd|grep|egrep|fgrep|sed|awk|gawk|mawk|tr|head|tail|base64|openssl|gzip|gunzip|zcat|sort|uniq|cut|fold|rev|tac|nl)$/.test(cmd)) return false;
+      }
+      return false;
+    }
     var pipeRest = null;
-    if (segs.length > 1) {
-      for (var si = 1; si < segs.length && pipeRest === null; si++) {
-        var before = segs.slice(0, si);
-        if (!before.some(function (s) { return segHasDownloader(lastCommand(s)); })) continue;
-        var seg = segs[si];
+    for (var gi = 0; gi < groups.length && pipeRest === null; gi++) {
+      var group = groups[gi];
+      for (var si = 1; si < group.length && pipeRest === null; si++) {
+        var before = group.slice(0, si);
+        if (!pipelineFeedsShell(group, si)) continue;
+        var seg = group[si];
         var ri = skipLeadingRedirects(seg, 0);
         while (ri < seg.length && isWrapperWord(seg[ri])) {
           var wn = wrapperName(seg[ri]);
@@ -2926,11 +2977,6 @@
     var script = fetchScript;
     if (!script && pipeRest === null) {
       // 只把真正被执行的本地脚本路径当作脚本来源；环境变量值、注释、URL 和下载命令的 -o 输出路径都不算
-      var localSegs = [[]];
-      words.forEach(function (w) {
-        if (/^[;&|]+$/.test(w)) localSegs.push([]);
-        else localSegs[localSegs.length - 1].push(w);
-      });
       function segRefersToLocalFile(seg, lw, di) {
         var base = lw.replace(/^\.\//, '');
         return seg.some(function (x, idx) {
@@ -2939,26 +2985,39 @@
           return y === base || y.endsWith('/' + base) || y.indexOf('=' + base) >= 0;
         });
       }
-      for (var li = 0; li < localSegs.length && !script; li++) {
-        var lw = localScriptInSeg(localSegs[li]);
-        if (!lw) continue;
-        // 本地路径若来自下载命令的输出（如 curl -o /tmp/x.sh URL/sb.sh && bash /tmp/x.sh），
-        // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
-        var fromDownload = false;
-        for (var lsi = 0; lsi < localSegs.length; lsi++) {
-          var lseg = localSegs[lsi];
-          var ldi = downloaderIndex(lseg);
-          if (ldi < 0) continue;
-          if (!segRefersToLocalFile(lseg, lw, ldi)) continue;
-          fromDownload = true;
-          script = scriptFromCommandText(lseg);
-          if (script) { localScriptWord = lw; }
-          else { localScriptWord = ''; hasFetchToken = true; }
-          break;
+      function pipeGroupRefersToFile(g, lsi, lw, ldi) {
+        // 下载器直接写进该文件（-o / 重定向目标），或同一管道组里经 tee 等后续段写进该文件
+        if (segRefersToLocalFile(g[lsi], lw, ldi)) return true;
+        for (var k = lsi + 1; k < g.length; k++) {
+          if (segRefersToLocalFile(g[k], lw, -1)) return true;
         }
-        if (fromDownload) break;
-        var ds = detectScript(lw);
-        if (ds) { localScriptWord = lw; script = ds; }
+        return false;
+      }
+      for (var lgi = 0; lgi < groups.length && !script; lgi++) {
+        for (var lsi2 = 0; lsi2 < groups[lgi].length && !script; lsi2++) {
+          var lw = localScriptInSeg(groups[lgi][lsi2]);
+          if (!lw) continue;
+          // 本地路径若来自下载命令的输出（如 curl -o /tmp/x.sh URL/sb.sh && bash /tmp/x.sh，
+          // 或 curl URL/sb.sh | tee /tmp/x.sh && bash /tmp/x.sh），
+          // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
+          var fromDownload = false;
+          for (var dgi = 0; dgi < groups.length && !fromDownload; dgi++) {
+            var dg = groups[dgi];
+            for (var dsi = 0; dsi < dg.length; dsi++) {
+              var ldi = downloaderIndex(dg[dsi]);
+              if (ldi < 0) continue;
+              if (!pipeGroupRefersToFile(dg, dsi, lw, ldi)) continue;
+              fromDownload = true;
+              script = scriptFromCommandText(dg[dsi]);
+              if (script) { localScriptWord = lw; }
+              else { localScriptWord = ''; hasFetchToken = true; }
+              break;
+            }
+          }
+          if (fromDownload) break;
+          var ds = detectScript(lw);
+          if (ds) { localScriptWord = lw; script = ds; }
+        }
       }
     }
     var tailWords = pipeRest !== null ? pipeRest : words;
@@ -3616,7 +3675,10 @@
     if (Date.now() - BLUR_PARSED_AT < 700) { BLUR_PARSED_AT = 0; return; }
     var cur = ($id('cmd').value || '').trim();
     if (cur && cur !== LAST_GEN) {
-      if (!applyPastedCommand(cur)) flashNote(PARSE_ERR || '⚠️ 框里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)），当前设置未改动。', true);
+      if (!applyPastedCommand(cur)) {
+        $id('cmd').value = LAST_GEN;
+        flashNote(PARSE_ERR || '⚠️ 框里的内容不是可识别的命令（需要 KEY=… 或 bash <(curl …)），当前设置未改动。', true);
+      }
       return;
     }
     // 框里还是当前生成的命令（或为空）→ 试着读剪贴板；1.2 秒没结果就走手动路径，避免点了没反应
