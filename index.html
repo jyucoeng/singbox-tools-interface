@@ -185,6 +185,8 @@
     }
     input[type="text"]:focus, select:focus, textarea:focus { border-color: var(--acc); }
     #mg-out { min-height: 120px; resize: vertical; line-height: 1.5; }
+    /* 生成结果框会随内容长高；复制按钮在 flex 行里默认 stretch，会被拉成和 textarea 一样高 */
+    #mg-copy { align-self: flex-start; }
     input.err { border-color: var(--err); box-shadow: 0 0 0 1px var(--err); }
     fieldset.lock-box { border: 0; margin: 0; padding: 0; min-width: 0; transition: opacity .25s; }
     .card.locked .lock-box { opacity: .6; }
@@ -2503,7 +2505,9 @@
     var out = [], i = 0, n = src.length, c, m, v, w, start, depth;
     while (i < n) {
       c = src.charAt(i);
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
+      // 与词法循环里的 /\s/ 保持同一口径：NBSP、全角空格、BOM 等也在这里跳过，
+      // 否则词循环遇到它们会立即 break 而 i 不前进，造成死循环卡死页面
+      if (/\s/.test(c)) { i++; continue; }
       if (c === '\\') {
         // 行尾反斜杠续行直接跳过；其余反斜杠转义交给普通词解析（如 list\ key）
         var topNext = src.charAt(i + 1);
@@ -2688,12 +2692,17 @@
     function shellOptHasS(w) { return shellOptHasFlag(w, 's'); }
     function isDownloaderWord(w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); }
     // 找出当前命令段里真正被执行的本地脚本路径（bash /root/sb.sh、source /root/sb.sh、/root/sb.sh）：
-    // 跳过包装词/shell 选项；下载命令的 -o 输出路径（curl -o /tmp/sb.sh URL）不是脚本调用。
+    // 跳过包装词/shell 选项/前导重定向；下载命令的 -o 输出路径（curl -o /tmp/sb.sh URL）不是脚本调用。
     function localScriptInSeg(seg) {
-      function asLocalScript(w) {
-        return (w && w.indexOf('://') < 0 && w.indexOf('<(') !== 0 && detectScript(w)) ? w : '';
+      // 只排除 URL / 进程替换；是否真是 sb.sh / mtp-new.sh 由调用处按文件名或下载命令的 URL 判断，
+      // 这样 curl URL/sb.sh -o /tmp/x.sh && bash /tmp/x.sh 也能识别（本地文件名不一定是 sb.sh）。
+      function asScriptOperand(w, fromShell) {
+        if (!w || w.indexOf('://') >= 0 || w.indexOf('<(') === 0) return '';
+        if (fromShell) return w;
+        // 直接执行（非 bash / source）：只把路径样式的词当脚本，避免把 curl / echo 等命令名当成脚本
+        return (w.indexOf('/') >= 0 || w.charAt(0) === '.' || /\.sh$/.test(w)) ? w : '';
       }
-      var i = 0;
+      var i = skipLeadingRedirects(seg, 0);
       while (i < seg.length && isWrapperWord(seg[i])) {
         var wn = wrapperName(seg[i]);
         i++;
@@ -2702,6 +2711,7 @@
           i++;
           if (needArg && i < seg.length) i++;
         }
+        i = skipLeadingRedirects(seg, i);
       }
       if (i >= seg.length) return '';
       if (isShellWord(seg[i])) {
@@ -2715,14 +2725,16 @@
           i++;
           if (shellNeed && i < seg.length) i++;
         }
-        return i < seg.length ? asLocalScript(seg[i]) : '';
+        // bash 2>/dev/null /root/sb.sh 这类把重定向夹在 shell 与脚本路径之间的写法
+        i = skipLeadingRedirects(seg, i);
+        return i < seg.length ? asScriptOperand(seg[i], true) : '';
       }
-      return asLocalScript(seg[i]);
+      return asScriptOperand(seg[i], false);
     }
-    // 找出一段命令里真正作为命令执行的下载器（跳过 sudo/env/nohup 等包装词）；
+    // 找出一段命令里真正作为命令执行的下载器（跳过前导重定向与 sudo/env/nohup 等包装词）；
     // 不能直接在整段文本里搜 curl/wget，否则 URL 里含 wget/curl 字样（如 https://wget.example.com/sb.sh）会误判下载方式
     function downloaderIndex(seg) {
-      var i = 0;
+      var i = skipLeadingRedirects(seg, 0);
       while (i < seg.length && isWrapperWord(seg[i])) {
         var wn = wrapperName(seg[i]);
         i++;
@@ -2731,6 +2743,7 @@
           i++;
           if (needArg && i < seg.length) i++;
         }
+        i = skipLeadingRedirects(seg, i);
       }
       return (i < seg.length && isDownloaderWord(seg[i])) ? i : -1;
     }
@@ -2824,6 +2837,15 @@
       return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)(?:.*)$/.test(w);
     }
     function redirNeedsArg(w) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(w); }
+    // 跳过命令开头/包装词之后的重定向（2>/dev/null curl ...、< /dev/null bash ...），
+    // 它们属于 shell 语法，不是命令名，也不应挡住下载器/本地脚本/管道后 shell 的识别
+    function skipLeadingRedirects(seg, i) {
+      while (i < seg.length && isRedirWord(seg[i])) {
+        if (redirNeedsArg(seg[i])) i++;
+        i++;
+      }
+      return i;
+    }
     // 只从下载命令的 URL 识别脚本名：避免把 tee / -o 的本地输出路径（如 /tmp/sb.sh）、
     // -H/--referer 等选项参数里的 URL 当成下载来源
     function scriptFromCommandText(text) {
@@ -2863,7 +2885,7 @@
         var before = segs.slice(0, si);
         if (!before.some(function (s) { return segHasDownloader(lastCommand(s)); })) continue;
         var seg = segs[si];
-        var ri = 0;
+        var ri = skipLeadingRedirects(seg, 0);
         while (ri < seg.length && isWrapperWord(seg[ri])) {
           var wn = wrapperName(seg[ri]);
           ri++;
@@ -2872,6 +2894,7 @@
             ri++;
             if (needArg && ri < seg.length) ri++;
           }
+          ri = skipLeadingRedirects(seg, ri);
         }
         if (ri < seg.length && isShellWord(seg[ri])) {
           sawShell = true;
@@ -2908,21 +2931,34 @@
         if (/^[;&|]+$/.test(w)) localSegs.push([]);
         else localSegs[localSegs.length - 1].push(w);
       });
+      function segRefersToLocalFile(seg, lw, di) {
+        var base = lw.replace(/^\.\//, '');
+        return seg.some(function (x, idx) {
+          if (idx === di) return false;   // 下载器命令名本身（如 bash curl）不是输出文件
+          var y = x.replace(/^\.\//, '');
+          return y === base || y.endsWith('/' + base) || y.indexOf('=' + base) >= 0;
+        });
+      }
       for (var li = 0; li < localSegs.length && !script; li++) {
         var lw = localScriptInSeg(localSegs[li]);
-        if (lw) { localScriptWord = lw; script = detectScript(lw); }
-      }
-      if (localScriptWord) {
-        // 本地路径若来自下载命令的输出（如 curl -o /tmp/sb.sh URL/install.sh && bash /tmp/sb.sh），
+        if (!lw) continue;
+        // 本地路径若来自下载命令的输出（如 curl -o /tmp/x.sh URL/sb.sh && bash /tmp/x.sh），
         // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
+        var fromDownload = false;
         for (var lsi = 0; lsi < localSegs.length; lsi++) {
           var lseg = localSegs[lsi];
-          if (!segHasDownloader(lseg)) continue;
-          if (!lseg.some(function (x) { return x.indexOf(localScriptWord) >= 0; })) continue;
+          var ldi = downloaderIndex(lseg);
+          if (ldi < 0) continue;
+          if (!segRefersToLocalFile(lseg, lw, ldi)) continue;
+          fromDownload = true;
           script = scriptFromCommandText(lseg);
-          if (!script) { localScriptWord = ''; hasFetchToken = true; }
+          if (script) { localScriptWord = lw; }
+          else { localScriptWord = ''; hasFetchToken = true; }
           break;
         }
+        if (fromDownload) break;
+        var ds = detectScript(lw);
+        if (ds) { localScriptWord = lw; script = ds; }
       }
     }
     var tailWords = pipeRest !== null ? pipeRest : words;
