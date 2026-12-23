@@ -357,7 +357,7 @@
 
       /* 输出区：两个下拉各占一行，下拉框右边缘对齐（原来 width:auto 一长一短） */
       .out-tools { gap: 8px; }
-      .out-tools label { flex: 1 1 100%; }
+      .out-tools label { flex: 1 1 100%; min-width: 0; }
       .out-tools select { flex: 1; min-width: 0; width: auto; padding: 10px 38px 10px 12px; }
 
       /* 生成的命令：white-space:pre 在窄屏只能横向滚动，长命令看不全；
@@ -948,7 +948,7 @@
 
       <section class="card" id="mg-card">
         <h2>④ Telemt 多用户管理命令生成 <span class="tip">需 python3，安装时已自动安装</span></h2>
-        <div class="row">
+        <div class="row wide">
           <label class="ck" for="mg-ready"><input type="checkbox" id="mg-ready"> 我已运行上方安装命令，管理员主账号（<span id="mg-main-user">admin</span>）已部署上线</label>
           <p class="note" id="mg-lock-note">🔒 生成多用户管理命令前，请先在服务器运行上方「Telemt 高性能版」安装命令（rep / ins），确认管理员主账号已部署上线后勾选。</p>
         </div>
@@ -1069,6 +1069,17 @@
   function isValidTelemtUser(v) { return /^[A-Za-z0-9_-]+$/.test(v); }
   // 与 sb.sh 的 _uuid_is_valid 一致：标准 UUID 或 32 位十六进制
   function isValidUuid(v) { return /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})$/.test(v); }
+  // Reality 私钥：与 sb.sh 的 init_reality_keypair / derive_reality_public_key 对齐，
+  // 必须是 32 字节随机数的 base64（标准或 URL-safe，可带一个 '=' 填充），否则脚本会重新生成 keypair
+  function isValidRealityPrivate(v) {
+    if (!/^[A-Za-z0-9+/_-]{43}=?$/.test(v)) return false;
+    if (typeof atob !== 'function') return true;
+    try {
+      var b64 = v.replace(/-/g, '+').replace(/_/g, '/');
+      if (b64.length === 43) b64 += '=';
+      return atob(b64).length === 32;
+    } catch (e) { return false; }
+  }
   // 与 sb.sh 的 is_valid_argo_token / prepare_argo_credentials(JSON) 对齐：
   //   含 TunnelSecret 的 JSON 凭据要求是完整合法 JSON，且 TunnelSecret / TunnelID 为非空字符串、TunnelID 字符合法；
   //   其余按 token 校验，拒绝空白/控制字符与 " ' ` $ \ %
@@ -1534,7 +1545,8 @@
     } else {
       envs.push(['REPORT_FLAG', "'0'"]);
     }
-    strEnv('reality_private', 'reality_private', envs);
+    var rpVal = val('reality_private');
+    if (rpVal && isValidRealityPrivate(rpVal)) envs.push(['reality_private', qv(rpVal)]);
     strEnv('name', 'name', envs);
     return wrapCmd(envs, URLS.sb, tail);
   }
@@ -1874,9 +1886,12 @@
       var el = $id(id);
       if (!el) return;
       if (id === 'argo_pt' && !argoActive) {
-        // 隧道配置隐藏时 argo_pt 不下发，隐藏字段里的旧值不提示/不标红
-        el.classList.remove('err');
-        el.removeAttribute('title');
+        // 隧道配置隐藏时 argo_pt 不下发，隐藏字段里的旧值不提示/不标红；
+        // 但端口冲突检查可能仍按默认 8001 标记了它，保留冲突红框与标题
+        if ((el.getAttribute('title') || '').indexOf('端口冲突') !== 0) {
+          el.classList.remove('err');
+          el.removeAttribute('title');
+        }
         return;
       }
       var v = String(el.value).trim();
@@ -2115,6 +2130,23 @@
         el.removeAttribute('title');
       }
     });
+    return bad;
+  }
+  // Reality 私钥校验：非空时必须是 32 字节 base64，非法值标红并从命令中剔除（否则脚本会重新生成 keypair）
+  function checkRealityPrivate() {
+    var bad = [];
+    var el = $id('reality_private');
+    if (!el) return bad;
+    el.classList.remove('err');
+    el.removeAttribute('title');
+    if (currentTab() !== 'sb') return bad;
+    var v = String(el.value).trim();
+    if (!v) return bad;
+    if (!isValidRealityPrivate(v)) {
+      el.classList.add('err');
+      el.setAttribute('title', 'Reality 私钥格式错误：应为 32 字节随机数的 base64（标准或 URL-safe，约 43-44 字符），可点「生成」');
+      bad.push('Reality 私钥不合法（' + v + '）：应为 32 字节随机数的 base64（可点「生成」重新生成），已从命令中剔除');
+    }
     return bad;
   }
   // direct_host 校验：开关关闭或为空时不报错；开启且非合法域名时报错（输入框标红 + 命令区 # 注释）
@@ -2384,7 +2416,7 @@
     var isMgmt = tab === 'sb'
       ? SB_MGMT_TAILS.indexOf(val('sb-tail') || 'rep') >= 0
       : MTPN_MGMT_TAILS.indexOf(val('mtpn-tail') || 'rep') >= 0;
-    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], cfHostBad = [], dhBad = [], sniBad = [], outBad = [], protoSel = [], argoTun = [], anyProto = [];
+    var conflicts = [], portBad = [], s5req = [], ngReq = [], rpReq = [], wsSni = [], cfHostBad = [], dhBad = [], sniBad = [], outBad = [], rpBad = [], protoSel = [], argoTun = [], anyProto = [];
     if (isMgmt) {
       clearFormErrMarks();
     } else {
@@ -2398,17 +2430,20 @@
       dhBad = checkDirectHost();
       sniBad = checkDirectSni();
       outBad = checkOutIp();
+      rpBad = checkRealityPrivate();
       protoSel = checkArgoWsCdnSelection();
       argoTun = checkArgoTunnel();
       anyProto = checkAnyProtocol();
     }
     var warnList = [];
     if (!isMgmt) {
-      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, cfHostBad, dhBad, sniBad, outBad, protoSel, argoTun, anyProto].forEach(function (arr) {
+      [conflicts, portBad, s5req, ngReq, rpReq, wsSni, cfHostBad, dhBad, sniBad, outBad, rpBad, protoSel, argoTun, anyProto].forEach(function (arr) {
         arr.forEach(function (c) { warnList.push(c); });
       });
     }
-    $id('cmd').value = withWarn(tab === 'sb' ? buildSb() : buildMtpNew(), warnList);
+    var mainCmd = tab === 'sb' ? buildSb() : buildMtpNew();
+    BUILD_ERR = /^# ⚠️ /.test(mainCmd);
+    $id('cmd').value = withWarn(mainCmd, warnList);
     LAST_GEN = $id('cmd').value;
     // 隐藏标签页不生成/校验 mg 输出：否则 MTP 专属字段的错误会漏到 sb 标签页的横幅里
     if (tab === 'mtpnew') {
@@ -2428,6 +2463,7 @@
       if (dhBad.length) uiError(dhBad.join('；'));
       if (sniBad.length) uiError(sniBad.join('；'));
       if (outBad.length) uiError(outBad.join('；'));
+      if (rpBad.length) uiError(rpBad.join('；'));
       if (protoSel.length) uiError(protoSel.join('；'));
       if (argoTun.length) uiError(argoTun.join('；'));
       if (anyProto.length) uiError(anyProto.join('；'));
@@ -2438,6 +2474,7 @@
 
   /* ---------------- 反向解析：把外部命令粘贴回来 → 反推回填表单 ---------------- */
   var LAST_GEN = '';
+  var BUILD_ERR = false;
   var APPLY_FAIL = [];
   var PARSE_ERR = '';
   var NOTE_TIMER = null;
@@ -2463,7 +2500,13 @@
     var out = [], i = 0, n = src.length, c, m, v, w, start, depth;
     while (i < n) {
       c = src.charAt(i);
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\\') { i++; continue; }
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
+      if (c === '\\') {
+        // 行尾反斜杠续行直接跳过；其余反斜杠转义交给普通词解析（如 list\ key）
+        var topNext = src.charAt(i + 1);
+        if (topNext === '\n') { i += 2; continue; }
+        if (topNext === '\r' && src.charAt(i + 2) === '\n') { i += 3; continue; }
+      }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
       if (c === ';' || c === '|' || (c === '&' && src.charAt(i + 1) !== '>')) {
         if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; continue; }
@@ -2476,6 +2519,7 @@
         start = i; depth = 0;
         while (i < n) {
           c = src.charAt(i);
+          if (c === '\\') { i += 2; continue; }
           if (c === "'") { i++; while (i < n && src.charAt(i) !== "'") i++; i++; continue; }
           if (c === '"') { i++; while (i < n && src.charAt(i) !== '"') i++; i++; continue; }
           if (c === '(') depth++;
@@ -2502,25 +2546,52 @@
           i++;
           while (i < n) {
             c = src.charAt(i);
-            if (c === '\\' && (src.charAt(i + 1) === '"' || src.charAt(i + 1) === '\\')) { v += src.charAt(i + 1); i += 2; continue; }
+            if (c === '\\') {
+              var dqNext = src.charAt(i + 1);
+              if (dqNext === '\n') { i += 2; continue; }
+              if (dqNext === '"' || dqNext === '\\' || dqNext === '$' || dqNext === '`') { v += dqNext; i += 2; continue; }
+            }
             if (c === '"') { i++; break; }
             v += c; i++;
           }
         } else {
-          while (i < n && !/[\s\\;|&]/.test(src.charAt(i))) { v += src.charAt(i); i++; }
+          while (i < n) {
+            c = src.charAt(i);
+            if (c === '\\') {
+              var uvNext = src.charAt(i + 1);
+              if (uvNext === '\n') { i += 2; continue; }
+              if (uvNext !== '') { v += uvNext; i += 2; continue; }
+              i++; continue;
+            }
+            if (/[\s;|&]/.test(c)) break;
+            v += c; i++;
+          }
         }
         out.push({ k: m[1], v: v });
         continue;
       }
       w = '';
+      var splitRedir = false;
       while (i < n) {
         c = src.charAt(i);
         if (/\s/.test(c) || c === ';' || c === '|') break;
+        if (c === '\\') {
+          var wNext = src.charAt(i + 1);
+          if (wNext === '\n') { i += 2; continue; }
+          if (wNext === '\r' && src.charAt(i + 2) === '\n') { i += 3; continue; }
+          if (wNext !== '') { w += wNext; i += 2; continue; }
+          i++; continue;
+        }
         if (c === '&') {
           // 2>&1 / >&2 / <&0 / &>file 里的 & 属于重定向操作符，不是控制符
           var prev = w.charAt(w.length - 1);
           var next = src.charAt(i + 1);
           if (!((w === '' && next === '>') || prev === '>' || prev === '<')) break;
+        }
+        // 词尾紧跟重定向（如 rep>/dev/null）：拆成两个 token；2>/dev/null、&>file 等整体保留
+        if ((c === '>' || c === '<') && w !== '' && w !== '&' && !/^\d+$/.test(w)) {
+          splitRedir = true;
+          break;
         }
         // 普通词里的引号也要按 shell 规则去掉，支持 bash <(curl ...) 'list key' 这类带引号的尾部动作
         if (c === "'") {
@@ -2532,8 +2603,12 @@
         if (c === '"') {
           i++;
           while (i < n && src.charAt(i) !== '"') {
-            if (src.charAt(i) === '\\' && (src.charAt(i + 1) === '"' || src.charAt(i + 1) === '\\')) {
-              w += src.charAt(i + 1); i += 2; continue;
+            if (src.charAt(i) === '\\') {
+              var qNext = src.charAt(i + 1);
+              if (qNext === '\n') { i += 2; continue; }
+              if (qNext === '"' || qNext === '\\' || qNext === '$' || qNext === '`') {
+                w += qNext; i += 2; continue;
+              }
             }
             w += src.charAt(i); i++;
           }
@@ -2542,6 +2617,7 @@
         }
         w += c; i++;
       }
+      if (splitRedir) { out.push(w); continue; }
       out.push(w);
     }
     return out;
@@ -2580,7 +2656,8 @@
       }
     });
     function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec|nohup|time)$/.test(w); }
-    function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh)$/.test(w); }
+    // source / . 也能执行进程替换里的脚本（source <(curl ...) rep）；zsh 同样支持进程替换
+    function isShellWord(w) { return /^(?:.*\/)?(?:bash|sh|zsh|source|\.)$/.test(w); }
     function isWrapperOpt(w) { return /^-[A-Za-z-]+(?:=.*)?$/.test(w); }
     // shell 自身选项既可能是 -x/-o，也可能是 +x/+o（如 bash +o pipefail）
     function isShellOpt(w) { return /^[+-][A-Za-z-]+(?:=.*)?$/.test(w); }
@@ -2594,6 +2671,34 @@
     }
     function shellOptNeedsArg(w) { return /^[-+][A-Za-z]*[oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
     function isDownloaderWord(w) { return /^(?:.*\/)?(?:curl|wget)$/.test(w); }
+    // 找出当前命令段里真正被执行的本地脚本路径（bash /root/sb.sh、source /root/sb.sh、/root/sb.sh）：
+    // 跳过包装词/shell 选项；下载命令的 -o 输出路径（curl -o /tmp/sb.sh URL）不是脚本调用。
+    function localScriptInSeg(seg) {
+      function asLocalScript(w) {
+        return (w && w.indexOf('://') < 0 && w.indexOf('<(') !== 0 && detectScript(w)) ? w : '';
+      }
+      var i = 0;
+      while (i < seg.length && isWrapperWord(seg[i])) {
+        var wn = wrapperName(seg[i]);
+        i++;
+        while (i < seg.length && isWrapperOpt(seg[i])) {
+          var needArg = wrapperOptNeedsArg(wn, seg[i]);
+          i++;
+          if (needArg && i < seg.length) i++;
+        }
+      }
+      if (i >= seg.length) return '';
+      if (isShellWord(seg[i])) {
+        i++;
+        while (i < seg.length && isShellOpt(seg[i])) {
+          var shellNeed = shellOptNeedsArg(seg[i]);
+          i++;
+          if (shellNeed && i < seg.length) i++;
+        }
+        return i < seg.length ? asLocalScript(seg[i]) : '';
+      }
+      return asLocalScript(seg[i]);
+    }
     // 找出一段命令里真正作为命令执行的下载器（跳过 sudo/env/nohup 等包装词）；
     // 不能直接在整段文本里搜 curl/wget，否则 URL 里含 wget/curl 字样（如 https://wget.example.com/sb.sh）会误判下载方式
     function firstDownloaderWord(seg) {
@@ -2699,25 +2804,23 @@
     var localScriptWord = '';
     var script = fetchScript;
     if (!script && pipeRest === null) {
-      // 只从非环境变量的词里找脚本名；环境变量值或注释里出现 sb.sh / mtp-new.sh 不能作为判断依据。
-      // 跳过 URL（含 ://），否则 curl -o /tmp/sb.sh URL/sb.sh && bash /tmp/sb.sh 会把 URL 误当成脚本路径
-      for (var wi = 0; wi < words.length && !script; wi++) {
-        if (words[wi].indexOf('://') >= 0) continue;
-        script = detectScript(words[wi]);
-        if (script) localScriptWord = words[wi];
+      // 只把真正被执行的本地脚本路径当作脚本来源；环境变量值、注释、URL 和下载命令的 -o 输出路径都不算
+      var localSegs = [[]];
+      words.forEach(function (w) {
+        if (/^[;&|]+$/.test(w)) localSegs.push([]);
+        else localSegs[localSegs.length - 1].push(w);
+      });
+      for (var li = 0; li < localSegs.length && !script; li++) {
+        var lw = localScriptInSeg(localSegs[li]);
+        if (lw) { localScriptWord = lw; script = detectScript(lw); }
       }
       if (localScriptWord) {
         // 本地路径若来自下载命令的输出（如 curl -o /tmp/sb.sh URL/install.sh && bash /tmp/sb.sh），
         // 必须按下载命令的 URL 判断脚本类型；URL 不是 sb.sh / mtp-new.sh 时不能凭本地文件名放行。
-        var localSegs = [[]];
-        words.forEach(function (w) {
-          if (/^[;&|]+$/.test(w)) localSegs.push([]);
-          else localSegs[localSegs.length - 1].push(w);
-        });
-        for (var li = 0; li < localSegs.length; li++) {
-          var lseg = localSegs[li];
+        for (var lsi = 0; lsi < localSegs.length; lsi++) {
+          var lseg = localSegs[lsi];
           if (!segHasDownloader(lseg)) continue;
-          if (lseg.indexOf(localScriptWord) < 0) continue;
+          if (!lseg.some(function (x) { return x.indexOf(localScriptWord) >= 0; })) continue;
           script = scriptFromCommandText(lseg.join(' '));
           if (!script) { localScriptWord = ''; hasFetchToken = true; }
           break;
@@ -3034,9 +3137,13 @@
     put('report-token', e.REPORT_TOKEN);
     put('report-machine-auto', e.REPORT_MACHINE);
     if (e.REPORT_MACHINE) {
-      // 命令里明确写死的机器名不应再被「自动跟随 name」覆盖
+      // 命令里的机器名与 name 相同时视为自动跟随（界面生成的自动值就是这样下发的），
+      // 回填后继续跟随 name 变化；与 name 不同则视为用户手填，固定不再被覆盖
       var rmEl = $id('report-machine-auto');
-      if (rmEl) rmEl.setAttribute('data-auto', '0');
+      if (rmEl) {
+        var rmAuto = !!(e.NAME && String(e.REPORT_MACHINE).trim() === String(e.NAME).trim());
+        rmEl.setAttribute('data-auto', rmAuto ? '1' : '0');
+      }
     }
     // 自动上报开启（或命令显式带了 REPORT_EXCLUDE）时按命令清空/回填勾选；
     // 命令没开启自动上报也没带 REPORT_EXCLUDE 时恢复默认勾选（默认排除 Socks5），避免粘贴普通命令后默认值丢失
@@ -3115,6 +3222,16 @@
       });
       return done();
     }
+    // 管理动作（del / list / start / stop / restart / usage 等）只生成裸命令，不读取安装环境变量；
+    // 也不能因为命令里没有 INSTALL_MODE 就推断成 Go 版，保留当前安装模式
+    if (p.tail && MTPN_MGMT_TAILS.indexOf(p.tail) >= 0) {
+      put('mtpn-tail', p.tail);
+      p.keys.forEach(function (k) {
+        var K = String(k).toUpperCase();
+        if (e[K] && APPLY_FAIL.indexOf(K) < 0) APPLY_FAIL.push(K);
+      });
+      return done();
+    }
     // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端，go / mtg / mtg-go 为 Go 后端
     var installMode = String(e.INSTALL_MODE || '').trim().toLowerCase();
     var telemtAlias = installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust';
@@ -3184,10 +3301,14 @@
     }
     APPLY_FAIL = [];
     var isMg = tab === 'mtpnew' && MG_TAILS.indexOf(p.tail) >= 0;
+    // 管理动作不携带安装模式：保留当前模式，避免被 resetForm + 模式推断改成 Go 版
+    var isMtpnMgmt = tab === 'mtpnew' && MTPN_MGMT_TAILS.indexOf(p.tail) >= 0;
+    var keepMtpnMode = isMtpnMgmt ? $id('mtpn-mode').value : '';
     switchTab(tab);
     // 子账号管理命令与安装命令是两条独立通道：只重置 ④ 的字段，保留 ①②③ 的安装设置
     if (isMg) resetIds(MG_FORM_IDS);
     else resetForm(tab);
+    if (isMtpnMgmt) $id('mtpn-mode').value = keepMtpnMode;
     var n = tab === 'sb' ? applySb(p) : applyMtp(p);
     if (tab === 'mtpnew') syncMtpnMode();
     if (p.dl) $id('dl').value = p.dl;
@@ -3195,11 +3316,13 @@
     regen();
     var extra = APPLY_FAIL.length ? '；' + APPLY_FAIL.length + ' 项未匹配（' + APPLY_FAIL.slice(0, 4).join('、') + '，界面没有对应选项或字段）' : '';
     var mgBad = isMg && String($id('mg-out').value || '').indexOf('# ⚠️') === 0;
+    var mainBad = !isMg && BUILD_ERR;
+    var noteBad = mgBad || mainBad;
     var tailWhere = isMg
       ? (mgBad ? '，但子账号命令参数还不完整（见 ④ 的提示）' : '，子账号命令已生成在 ④ 的框里')
-      : '，下方命令已按回填结果重新生成';
-    flashNote((mgBad ? '⚠️ ' : '✅ ') + '已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
-      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length || mgBad);
+      : (mainBad ? '，但回填后的参数校验未通过（见下方命令框与顶部提示），未生成完整命令' : '，下方命令已按回填结果重新生成');
+    flashNote((noteBad ? '⚠️ ' : '✅ ') + '已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
+      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length || noteBad);
     return true;
   }
 
