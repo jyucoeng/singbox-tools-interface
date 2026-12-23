@@ -2506,13 +2506,40 @@
     // shell 只在「命令开头」或 env/export/sudo/time 之后把 KEY=VALUE 当环境变量赋值；
     // 其他位置（如 curl --data foo=bar、bash script rep NAME=foo）里的 KEY=VALUE 是普通参数，
     // 不能吞成环境变量，否则会打乱下载器选项参数解析并误改表单。
-    var atCmdStart = true, cmdWord = '', redirPending = false;
+    // 包装词（env/sudo/time 等）可能带自己的选项和选项参数（如 sudo -u root、env -u FOO），
+    // 要跳过这些参数直到真正的命令词出现；命令词一旦出现，后面的 KEY=VALUE 就都是普通参数了。
+    var atCmdStart = true, cmdWord = '', redirPending = false, wrapperArgPending = false;
     function isRedirToken(x) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)/.test(x); }
     function isRedirOpOnly(x) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(x); }
+    function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec|nohup|time)$/.test(w); }
+    function wrapperName(w) { return w.replace(/^.*\//, '').toLowerCase(); }
+    function isWrapperOpt(w) { return /^-[A-Za-z-]+(?:=.*)?$/.test(w); }
+    function wrapperOptNeedsArg(name, w) {
+      if (w.indexOf('=') >= 0) return false;
+      if (name === 'env') return /^-(?:u|C|S)$/.test(w) || /^--(?:unset|chdir|split-string)$/.test(w);
+      if (name === 'sudo') return /^-(?:u|g|h|p|C|D|r|t|T|U)$/.test(w) || /^--(?:user|group|host|prompt|chdir|role|type|command-timeout|other-user)$/.test(w);
+      if (name === 'exec') return w === '-a' || w === '--a';
+      return false;
+    }
+    function inWrapperPrefix() { return atCmdStart || (cmdWord !== '' && isWrapperWord(cmdWord)); }
+    // 只有这些包装词后面的 KEY=VALUE 才按 shell 环境变量赋值解析（command/exec/nohup 后面不会把 KEY=VALUE 当赋值）
+    function inAssignPrefix() { return atCmdStart || /^(?:.*\/)?(?:sudo|env|export|time)$/.test(cmdWord); }
     function noteWord(x) {
       if (redirPending) { redirPending = false; return; }
-      if (isRedirToken(x)) { if (isRedirOpOnly(x)) redirPending = true; return; }
-      if (atCmdStart) { atCmdStart = false; cmdWord = x; }
+      // <(...) 是普通词/重定向目标，不是重定向操作符
+      if (x.indexOf('<(') !== 0 && isRedirToken(x)) {
+        if (isRedirOpOnly(x)) redirPending = true;
+        return;
+      }
+      if (wrapperArgPending) { wrapperArgPending = false; return; }
+      if (!inWrapperPrefix()) return;
+      if (cmdWord !== '' && isWrapperOpt(x)) {
+        if (wrapperOptNeedsArg(wrapperName(cmdWord), x)) wrapperArgPending = true;
+        return;
+      }
+      // 真正的命令词（或下一个包装词）：记录后，若它不是包装词则不再允许按环境变量解析赋值
+      atCmdStart = false;
+      cmdWord = x;
     }
     while (i < n) {
       c = src.charAt(i);
@@ -2520,7 +2547,7 @@
       // 否则词循环遇到它们会立即 break 而 i 不前进，造成死循环卡死页面
       if (c === '\n' || c === '\r') {
         // 未转义的换行是命令分隔符：新行重新从命令开头计
-        atCmdStart = true; cmdWord = ''; redirPending = false;
+        atCmdStart = true; cmdWord = ''; redirPending = false; wrapperArgPending = false;
         i++; continue;
       }
       if (/\s/.test(c)) { i++; continue; }
@@ -2532,11 +2559,11 @@
       }
       if (c === '#') { while (i < n && src.charAt(i) !== '\n') i++; continue; }
       if (c === ';' || c === '|' || (c === '&' && src.charAt(i + 1) !== '>')) {
-        if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; atCmdStart = true; cmdWord = ''; redirPending = false; continue; }
+        if (c === '|' && src.charAt(i + 1) === '&') { out.push('|'); i += 2; atCmdStart = true; cmdWord = ''; redirPending = false; wrapperArgPending = false; continue; }
         start = i;
         while (i < n && src.charAt(i) === c) i++;
         out.push(src.slice(start, i));
-        atCmdStart = true; cmdWord = ''; redirPending = false;
+        atCmdStart = true; cmdWord = ''; redirPending = false; wrapperArgPending = false;
         continue;
       }
       if (c === '<' && src.charAt(i + 1) === '(') {
@@ -2551,10 +2578,10 @@
           i++;
         }
         out.push(src.slice(start, i));
-        if (atCmdStart) { atCmdStart = false; cmdWord = ''; }
+        noteWord(src.slice(start, i));
         continue;
       }
-      m = (atCmdStart || /^(?:env|export|sudo|time)$/.test(cmdWord))
+      m = (inAssignPrefix() && !redirPending && !wrapperArgPending)
         ? /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(src.slice(i, i + 96)) : null;
       if (m) {
         i += m[0].length; v = '';
@@ -2612,8 +2639,8 @@
           var next = src.charAt(i + 1);
           if (!((w === '' && next === '>') || prev === '>' || prev === '<')) break;
         }
-        // 词尾紧跟重定向（如 rep>/dev/null）：拆成两个 token；2>/dev/null、&>file 等整体保留
-        if ((c === '>' || c === '<') && w !== '' && w !== '&' && !/^\d+$/.test(w)) {
+        // 词尾紧跟重定向（如 rep>/dev/null）：拆成两个 token；2>/dev/null、&>file、>> 等整体保留
+        if ((c === '>' || c === '<') && w !== '' && w !== '&' && !/^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(w) && !/^\d+$/.test(w)) {
           splitRedir = true;
           break;
         }
@@ -2777,7 +2804,7 @@
     // curl/wget 的选项参数（如 -H 头、--referer、-o 输出路径）里也可能带 sb.sh 链接，
     // 这些不是下载来源；只把真正的 URL 操作数交给 detectScript 判断脚本类型。
     var CURL_SHORT_ARG = 'AbcCdDeEFHKmoPQrTtUuwxXyYz';
-    var WGET_SHORT_ARG = 'aABDeIlOoPQRtTUwX';
+    var WGET_SHORT_ARG = 'aABDeiIlOoPQRtTUwX';
     var CURL_LONG_ARG = {};
     ('header referer output user user-agent data data-ascii data-binary data-raw data-urlencode json form form-string ' +
      'request max-time connect-timeout write-out cookie cookie-jar proxy proxy-user config cert key cacert capath ' +
@@ -2819,6 +2846,12 @@
       var out = [], i = di + 1, endOpts = false;
       while (i < seg.length) {
         var w = seg[i];
+        // 重定向操作符及其目标（>/tmp/sb.sh、2>/dev/null、2>&1 等）是 shell 语法，不是下载 URL 操作数；
+        // 否则 curl URL/install.sh > /tmp/sb.sh 会把重定向目标 /tmp/sb.sh 误当成下载来源
+        if (isRedirWord(w)) {
+          i += redirNeedsArg(w) && i + 1 < seg.length ? 2 : 1;
+          continue;
+        }
         if (!endOpts && w === '--') { endOpts = true; i++; continue; }
         if (!endOpts && w.charAt(0) === '-' && w !== '-') {
           if (w.indexOf('--') === 0) {
@@ -2909,9 +2942,10 @@
     function pipelineFeedsShell(g, si) {
       for (var k = si - 1; k >= 0; k--) {
         var s = g[k];
-        if (segHasDownloader(lastCommand(s))) return true;
-        // 该段若把 stdout 重定向走（> / >> / &> / 1> / >&2），管道里就收不到脚本内容
+        // 该段若把 stdout 重定向走（> / >> / &> / 1> / >&2），管道里就收不到脚本内容；
+        // 下载器段同样要先看这一点（curl URL > /tmp/x | bash 的 bash 读不到脚本）
         if (s.some(function (x) { return /^(?:&|1)?>>?/.test(x); })) return false;
+        if (segHasDownloader(lastCommand(s))) return true;
         var i = skipLeadingRedirects(s, 0);
         while (i < s.length && isWrapperWord(s[i])) {
           var wn = wrapperName(s[i]);
@@ -2982,7 +3016,16 @@
         return seg.some(function (x, idx) {
           if (idx === di) return false;   // 下载器命令名本身（如 bash curl）不是输出文件
           var y = x.replace(/^\.\//, '');
-          return y === base || y.endsWith('/' + base) || y.indexOf('=' + base) >= 0;
+          // 重定向目标/选项参数可能和操作符连在一起（>/tmp/sb.sh、2>/tmp/sb.sh、-o/tmp/sb.sh），先剥掉前缀再比对
+          var yr = y.replace(/^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)/, '');
+          var yo = y.replace(/^-[A-Za-z-]+(?=\/)/, '');
+          // -osb.sh / -o/tmp/sb.sh 这类短选项与输出路径连写（选项簇最后一个字母是 o/O）
+          var attachedOut = y.charAt(0) === '-' && y.length > base.length &&
+            y.slice(-base.length) === base && /[oO]/.test(y.charAt(y.length - base.length - 1));
+          if (attachedOut) return true;
+          return [y, yr, yo].some(function (z) {
+            return z === base || z.endsWith('/' + base) || z.indexOf('=' + base) >= 0;
+          });
         });
       }
       function pipeGroupRefersToFile(g, lsi, lw, ldi) {
