@@ -2526,6 +2526,7 @@
       if (name === 'env') return /^-(?:u|C|S)$/.test(w) || /^--(?:unset|chdir|split-string)$/.test(w);
       if (name === 'sudo') return /^-(?:u|g|h|p|C|D|r|t|T|U)$/.test(w) || /^--(?:user|group|host|prompt|chdir|role|type|command-timeout|other-user)$/.test(w);
       if (name === 'exec') return w === '-a' || w === '--a';
+      if (name === 'time') return /^-(?:f|o)$/.test(w) || /^--(?:format|output)$/.test(w);
       return false;
     }
     function inWrapperPrefix() { return atCmdStart || (cmdWord !== '' && isWrapperWord(cmdWord)); }
@@ -2707,20 +2708,60 @@
   function parseCmdText(text) {
     var raw = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     var toks = tokenizeCmd(raw);
-    var env = {}, keys = [], words = [], fetchTokens = [], fetchScript = '', fetchToken = '', scriptFetchToken = '', hasFetchToken = false;
+    var words = [], wordCmdIdx = [], assigns = [], fetchTokens = [], fetchTokenCmds = [];
+    var fetchScript = '', fetchToken = '', scriptFetchToken = '', scriptFetchCmd = -1, hasFetchToken = false;
     var hasContinuation = /\\\n/.test(raw);
     // sawShell：命令里出现了 shell 调用；shellC：shell 用了 -c（后跟命令字符串，不是脚本路径/尾部动作）
     var sawShell = false, shellC = false;
+    // 按简单命令（; && || & |）切分，记录赋值与进程替换所在命令：
+    // 1) 只有真正作用于脚本调用的赋值才回填，脚本之后或其他命令前的赋值不算；
+    // 2) 只有作为 shell 调用参数（bash <(curl ...)）的进程替换才作为脚本来源，
+    //    避免 diff <(curl .../sb.sh) ...; bash /root/sb.sh rep 里的无关进程替换抢占脚本识别。
+    var cmdSegs = [[]], curCmd = 0;
     toks.forEach(function (t) {
-      if (t && typeof t === 'object') { env[t.k.toUpperCase()] = t.v; keys.push(t.k); }
-      else if (t) {
-        if (t.indexOf('<(') === 0) {
+      if (typeof t === 'string' && /^[;&|]+$/.test(t)) {
+        words.push(t);
+        wordCmdIdx.push(-1);
+        cmdSegs.push([]);
+        curCmd++;
+        return;
+      }
+      if (t && typeof t === 'object') {
+        assigns.push({ k: t.k, v: t.v, cmd: curCmd });
+        cmdSegs[curCmd].push(t);
+        return;
+      }
+      if (t) {
+        cmdSegs[curCmd].push(t);
+        words.push(t);
+        wordCmdIdx.push(curCmd);
+      }
+    });
+    function segCommandWord(segToks) {
+      var str = segToks.filter(function (x) { return typeof x === 'string'; });
+      var i = skipLeadingRedirects(str, 0);
+      while (i < str.length && isWrapperWord(str[i])) {
+        var wn = wrapperName(str[i]);
+        i++;
+        while (i < str.length && isWrapperOpt(str[i])) {
+          var need = wrapperOptNeedsArg(wn, str[i]);
+          i++;
+          if (need && i < str.length) i++;
+        }
+        i = skipLeadingRedirects(str, i);
+      }
+      return i < str.length ? str[i] : '';
+    }
+    cmdSegs.forEach(function (seg, segIdx) {
+      if (!isShellWord(segCommandWord(seg))) return;
+      seg.forEach(function (t) {
+        if (typeof t === 'string' && t.indexOf('<(') === 0) {
           hasFetchToken = true;
           if (!fetchToken) fetchToken = t;
           fetchTokens.push(t);
+          fetchTokenCmds.push(segIdx);
         }
-        words.push(t);
-      }
+      });
     });
     function isWrapperWord(w) { return /^(?:.*\/)?(?:sudo|env|export|command|exec|nohup|time)$/.test(w); }
     // source / . 也能执行进程替换里的脚本（source <(curl ...) rep）；zsh 同样支持进程替换
@@ -2734,6 +2775,7 @@
       if (name === 'env') return /^-(?:u|C|S)$/.test(w) || /^--(?:unset|chdir|split-string)$/.test(w);
       if (name === 'sudo') return /^-(?:u|g|h|p|C|D|r|t|T|U)$/.test(w) || /^--(?:user|group|host|prompt|chdir|role|type|command-timeout|other-user)$/.test(w);
       if (name === 'exec') return w === '-a' || w === '--a';
+      if (name === 'time') return /^-(?:f|o)$/.test(w) || /^--(?:format|output)$/.test(w);
       return false;
     }
     function shellOptNeedsArg(w) { return /^[-+][A-Za-z]*[oO]$/.test(w) || /^--(?:rcfile|init-file)$/.test(w); }
@@ -2912,9 +2954,95 @@
       }
       return i;
     }
+    // 管道里把 stdin 透传到 stdout 的过滤命令
+    var PASS_FILTER_RE = /^(?:tee|cat|dd|grep|egrep|fgrep|sed|awk|gawk|mawk|tr|head|tail|base64|openssl|gzip|gunzip|zcat|sort|uniq|cut|fold|rev|tac|nl)$/;
+    // 该命令段是否把 stdout 重定向走（> / >> / &> / 1> / >&2）；stderr 重定向（2>/dev/null、2>&1）不算
+    function segHasStdoutRedirect(seg) {
+      return seg.some(function (x) { return /^(?:&|1)?>>?/.test(x); });
+    }
+    // 下载器的响应体是否真的输出到 stdout（而不是写进文件）：
+    //   curl 默认 stdout；-o FILE / --output FILE / -O / --remote-name 写文件（-o -、-o /dev/stdout 除外）
+    //   wget 默认写文件；只有 -O - / --output-document=-（或 /dev/stdout）才输出到 stdout
+    // 写文件的下载器喂给后续 bash 的 stdin 是空的，不能算作脚本来源。
+    function downloaderFeedsStdout(seg, di, name) {
+      var i = di + 1, endOpts = false;
+      var isStdoutTarget = function (t) { return t === '-' || t === '/dev/stdout'; };
+      var curlHead = false, curlFileOut = false, curlStdoutOut = false, wgetOut = null;
+      while (i < seg.length) {
+        var w = seg[i];
+        if (isRedirWord(w)) {
+          i += redirNeedsArg(w) && i + 1 < seg.length ? 2 : 1;
+          continue;
+        }
+        if (!endOpts && w === '--') { endOpts = true; i++; continue; }
+        if (!endOpts && w.charAt(0) === '-' && w !== '-') {
+          if (w.indexOf('--') === 0) {
+            var eq = w.indexOf('=');
+            var opt = eq >= 0 ? w.slice(0, eq) : w;
+            var val = eq >= 0 ? w.slice(eq + 1) : null;
+            if (name === 'curl') {
+              if (opt === '--output') {
+                var tgt = val !== null ? val : (i + 1 < seg.length ? seg[i + 1] : '');
+                if (isStdoutTarget(tgt)) curlStdoutOut = true; else curlFileOut = true;
+                i += val !== null ? 1 : 2; continue;
+              }
+              if (opt === '--remote-name' || opt === '--remote-name-all') { curlFileOut = true; i++; continue; }
+              if (opt === '--head') { curlHead = true; i++; continue; }
+            } else if (opt === '--output-document') {
+              wgetOut = val !== null ? val : (i + 1 < seg.length ? seg[i + 1] : '');
+              i += val !== null ? 1 : 2; continue;
+            }
+            if (val !== null) { i++; continue; }
+            i += longOptTakesArg(name, opt) ? 2 : 1;
+            continue;
+          }
+          var cluster = w.slice(1);
+          var consumed = false;
+          if (name === 'curl') {
+            for (var k = 0; k < cluster.length; k++) {
+              var ch = cluster.charAt(k);
+              if (ch === 'O') { curlFileOut = true; continue; }
+              if (ch === 'I') { curlHead = true; continue; }
+              if (ch === 'o') {
+                var rest = cluster.slice(k + 1);
+                var ot = rest !== '' ? rest : (i + 1 < seg.length ? seg[i + 1] : '');
+                if (isStdoutTarget(ot)) curlStdoutOut = true; else curlFileOut = true;
+                i += rest !== '' ? 1 : 2;
+                consumed = true; break;
+              }
+              if (CURL_SHORT_ARG.indexOf(ch) >= 0) {
+                i += cluster.slice(k + 1) !== '' ? 1 : 2;
+                consumed = true; break;
+              }
+            }
+          } else {
+            for (var k2 = 0; k2 < cluster.length; k2++) {
+              var ch2 = cluster.charAt(k2);
+              if (ch2 === 'O') {
+                var rest2 = cluster.slice(k2 + 1);
+                wgetOut = rest2 !== '' ? rest2 : (i + 1 < seg.length ? seg[i + 1] : '');
+                i += rest2 !== '' ? 1 : 2;
+                consumed = true; break;
+              }
+              if (WGET_SHORT_ARG.indexOf(ch2) >= 0) {
+                i += cluster.slice(k2 + 1) !== '' ? 1 : 2;
+                consumed = true; break;
+              }
+            }
+          }
+          if (!consumed) i++;
+          continue;
+        }
+        i++;
+      }
+      if (name === 'curl') return !curlHead && !curlFileOut;
+      return wgetOut !== null && isStdoutTarget(wgetOut);
+    }
     // 只从下载命令的 URL 识别脚本名：避免把 tee / -o 的本地输出路径（如 /tmp/sb.sh）、
-    // -H/--referer 等选项参数里的 URL 当成下载来源
-    function scriptFromCommandText(text) {
+    // -H/--referer 等选项参数里的 URL 当成下载来源。
+    // requireStdout 用于进程替换：必须确实有脚本内容写到 stdout（下载器写文件 / 被重定向走都不算），
+    // 无下载器时只接受 cat/sed 等透传读取本地脚本的写法，避免把 echo /tmp/sb.sh 误当成脚本来源。
+    function scriptFromCommandText(text, requireStdout) {
       var isToks = Object.prototype.toString.call(text) === '[object Array]';
       var toks = isToks ? text.slice() : tokenizeCmd(String(text || '')).filter(function (x) { return typeof x === 'string'; });
       var cmdSegs = [[]];
@@ -2924,25 +3052,41 @@
       });
       var sawDownloader = false;
       for (var ci = 0; ci < cmdSegs.length; ci++) {
-        var di = downloaderIndex(cmdSegs[ci]);
+        var seg = cmdSegs[ci];
+        var di = downloaderIndex(seg);
         if (di < 0) continue;
         sawDownloader = true;
-        var urls = downloaderOperands(cmdSegs[ci], di, wrapperName(cmdSegs[ci][di]));
+        var dname = wrapperName(seg[di]);
+        var urls = downloaderOperands(seg, di, dname);
         for (var uj = 0; uj < urls.length; uj++) {
           var ds = detectScript(urls[uj]);
-          if (ds) return ds;
+          if (!ds) continue;
+          if (!requireStdout || (!segHasStdoutRedirect(seg) && downloaderFeedsStdout(seg, di, dname))) return ds;
         }
       }
-      return sawDownloader ? '' : detectScript(isToks ? toks.join(' ') : text);
+      if (sawDownloader) return '';
+      if (requireStdout) {
+        for (var fi = 0; fi < cmdSegs.length; fi++) {
+          var fseg = cmdSegs[fi];
+          if (segHasStdoutRedirect(fseg)) continue;
+          var cw = segCommandWord(fseg);
+          if (!cw || !PASS_FILTER_RE.test(wrapperName(cw))) continue;
+          var fds = detectScript(fseg.join(' '));
+          if (fds) return fds;
+        }
+        return '';
+      }
+      return detectScript(isToks ? toks.join(' ') : text);
     }
-    fetchTokens.forEach(function (t) {
+    fetchTokens.forEach(function (t, ti) {
       if (fetchScript) return;
-      var innerScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
+      var innerScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t, true);
       if (innerScript) {
         fetchScript = innerScript;
         // 记住真正识别出脚本的那个进程替换 token：下载方式识别与尾部动作定位都应以它为准，
         // 避免命令里前面无关的 <(…) 抢走 fetchToken。
         scriptFetchToken = t;
+        scriptFetchCmd = fetchTokenCmds[ti];
         fetchToken = t;
       }
     });
@@ -2965,8 +3109,13 @@
         var s = g[k];
         // 该段若把 stdout 重定向走（> / >> / &> / 1> / >&2），管道里就收不到脚本内容；
         // 下载器段同样要先看这一点（curl URL > /tmp/x | bash 的 bash 读不到脚本）
-        if (s.some(function (x) { return /^(?:&|1)?>>?/.test(x); })) return false;
-        if (segHasDownloader(lastCommand(s))) return true;
+        if (segHasStdoutRedirect(s)) return false;
+        var lc = lastCommand(s);
+        var ldi = downloaderIndex(lc);
+        if (ldi >= 0) {
+          // 下载器把脚本写进文件（curl -o/-O、wget 默认或 -O FILE）时 stdout 为空，喂不到后面的 bash
+          return downloaderFeedsStdout(lc, ldi, wrapperName(lc[ldi]));
+        }
         var i = skipLeadingRedirects(s, 0);
         while (i < s.length && isWrapperWord(s[i])) {
           var wn = wrapperName(s[i]);
@@ -2980,11 +3129,12 @@
         }
         if (i >= s.length) return false;
         var cmd = wrapperName(s[i]);
-        if (!/^(?:tee|cat|dd|grep|egrep|fgrep|sed|awk|gawk|mawk|tr|head|tail|base64|openssl|gzip|gunzip|zcat|sort|uniq|cut|fold|rev|tac|nl)$/.test(cmd)) return false;
+        if (!PASS_FILTER_RE.test(cmd)) return false;
       }
       return false;
     }
-    var pipeRest = null;
+    var pipeRest = null, pipeCmd = -1;
+    var cmdBase = 0;
     for (var gi = 0; gi < groups.length && pipeRest === null; gi++) {
       var group = groups[gi];
       for (var si = 1; si < group.length && pipeRest === null; si++) {
@@ -3017,6 +3167,7 @@
           // 避免把引号里的头/URL 拆成独立的 URL 操作数
           fetchScript = scriptFromCommandText(fetchCmdToks || fetchCmd || joinedLeft);
           pipeRest = seg.slice(ri + 1);
+          pipeCmd = cmdBase + si;
           while (pipeRest.length && isShellOpt(pipeRest[0])) {
             var pOpt = pipeRest[0];
             var pHasC = shellOptHasC(pOpt);
@@ -3027,6 +3178,7 @@
           }
         }
       }
+      cmdBase += group.length;
     }
     var localScriptWord = '';
     var script = fetchScript;
@@ -3103,7 +3255,7 @@
       var sourceSegStart = -1;
       if (scriptFetchToken) {
         for (var twi = 0; twi < words.length; twi++) {
-          if (words[twi] === scriptFetchToken) {
+          if (words[twi] === scriptFetchToken && wordCmdIdx[twi] === scriptFetchCmd) {
             var tst = twi;
             while (tst > 0 && !/^[;&|]+$/.test(words[tst - 1])) tst--;
             sourceSegStart = tst;
@@ -3190,6 +3342,39 @@
     var tailNorm = tailParts.slice();
     if (tailNorm.length) tailNorm[0] = tailNorm[0].toLowerCase();
     var tail = tailNorm.join(' ');
+    // 只回填真正作用于脚本调用的赋值：同一简单命令里的赋值，或脚本之前仅由赋值 / export
+    // 构成的独立命令（兼容多行变量片段与 export）；脚本之后或其他命令前的赋值不影响脚本，忽略。
+    var targetCmd = -1;
+    if (pipeRest !== null) targetCmd = pipeCmd;
+    else if (scriptFetchToken) targetCmd = scriptFetchCmd;
+    else if (localScriptWord && sourceSegStart >= 0) targetCmd = wordCmdIdx[sourceSegStart];
+    var env = {}, keys = [];
+    var activeAssigns = assigns;
+    if (targetCmd >= 0) {
+      var cmdMeta = cmdSegs.map(function (seg) {
+        var hasWord = false, firstWord = '', hasAssign = false;
+        for (var mk = 0; mk < seg.length; mk++) {
+          if (seg[mk] && typeof seg[mk] === 'object') { hasAssign = true; continue; }
+          if (typeof seg[mk] === 'string' && !hasWord) { firstWord = seg[mk]; hasWord = true; }
+        }
+        return {
+          pureAssign: hasAssign && !hasWord,
+          exportCmd: hasWord && /^(?:.*\/)?export$/.test(firstWord)
+        };
+      });
+      activeAssigns = assigns.filter(function (a) {
+        if (a.cmd === targetCmd) return true;
+        if (a.cmd < targetCmd) {
+          var m = cmdMeta[a.cmd];
+          return !!(m && (m.pureAssign || m.exportCmd));
+        }
+        return false;
+      });
+    }
+    activeAssigns.forEach(function (a) {
+      env[a.k.toUpperCase()] = a.v;
+      keys.push(a.k);
+    });
     if (!script && keys.length) {
       script = (env.PORT || env.DOMAIN || env.TELEMT_USER || env.TELEMT_SECRET || env.TELEMT_QUOTA ||
         env.TELEMT_EXPIRE || env.TELEMT_SPEED_UP || env.TELEMT_SPEED_DOWN || env.TELEMT_RESET_DAY ||
