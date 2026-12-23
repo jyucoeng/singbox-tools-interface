@@ -260,6 +260,8 @@
       border: 1px solid var(--err); border-radius: 12px;
       background: rgba(239,68,68,.08); color: var(--err);
       font-size: 13.5px; line-height: 1.6;
+      /* 错误文案里可能带用户输入的长域名/IP/变量名，窄屏必须能断行 */
+      overflow-wrap: anywhere; word-break: break-word;
     }
 
     /* protocol grid */
@@ -318,7 +320,7 @@
       min-height: 150px; resize: vertical; white-space: pre;
       font-size: 13.5px; line-height: 1.55;
     }
-    .hint { font-size: 12.5px; color: var(--sub); margin: 8px 0 0; }
+    .hint { font-size: 12.5px; color: var(--sub); margin: 8px 0 0; overflow-wrap: anywhere; word-break: break-word; }
 
     footer { margin-top: 26px; text-align: center; font-size: 13px; color: var(--sub); line-height: 1.8; }
     .ok-msg { color: var(--ok) !important; }
@@ -2145,7 +2147,7 @@
     if (!isValidRealityPrivate(v)) {
       el.classList.add('err');
       el.setAttribute('title', 'Reality 私钥格式错误：应为 32 字节随机数的 base64（标准或 URL-safe，约 43-44 字符），可点「生成」');
-      bad.push('Reality 私钥不合法（' + v + '）：应为 32 字节随机数的 base64（可点「生成」重新生成），已从命令中剔除');
+      bad.push('Reality 私钥不合法：应为 32 字节随机数的 base64（可点「生成」重新生成），已从命令中剔除');
     }
     return bad;
   }
@@ -2532,40 +2534,38 @@
       m = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(src.slice(i, i + 96));
       if (m) {
         i += m[0].length; v = '';
-        if (src.charAt(i) === "'") {
-          i++;
-          while (i < n) {
-            if (src.charAt(i) === "'") {
-              // qv() 生成的 '\'' 转义
-              if (src.charAt(i + 1) === '\\' && src.charAt(i + 2) === "'" && src.charAt(i + 3) === "'") { v += "'"; i += 4; continue; }
-              i++; break;
-            }
-            v += src.charAt(i); i++;
+        // 按 shell 赋值语法读取整段值：单/双引号与裸字符可以拼接（如 NAME='a''b'），
+        // 未加引号的 > < ( ) 是操作符（如 HYPT=2082>/dev/null），不能吞进变量值里
+        while (i < n) {
+          c = src.charAt(i);
+          if (/[\s;|&<>()]/.test(c)) break;
+          if (c === "'") {
+            i++;
+            while (i < n && src.charAt(i) !== "'") { v += src.charAt(i); i++; }
+            if (i < n) i++;
+            continue;
           }
-        } else if (src.charAt(i) === '"') {
-          i++;
-          while (i < n) {
-            c = src.charAt(i);
-            if (c === '\\') {
-              var dqNext = src.charAt(i + 1);
-              if (dqNext === '\n') { i += 2; continue; }
-              if (dqNext === '"' || dqNext === '\\' || dqNext === '$' || dqNext === '`') { v += dqNext; i += 2; continue; }
+          if (c === '"') {
+            i++;
+            while (i < n) {
+              c = src.charAt(i);
+              if (c === '\\') {
+                var dqNext = src.charAt(i + 1);
+                if (dqNext === '\n') { i += 2; continue; }
+                if (dqNext === '"' || dqNext === '\\' || dqNext === '$' || dqNext === '`') { v += dqNext; i += 2; continue; }
+              }
+              if (c === '"') { i++; break; }
+              v += c; i++;
             }
-            if (c === '"') { i++; break; }
-            v += c; i++;
+            continue;
           }
-        } else {
-          while (i < n) {
-            c = src.charAt(i);
-            if (c === '\\') {
-              var uvNext = src.charAt(i + 1);
-              if (uvNext === '\n') { i += 2; continue; }
-              if (uvNext !== '') { v += uvNext; i += 2; continue; }
-              i++; continue;
-            }
-            if (/[\s;|&]/.test(c)) break;
-            v += c; i++;
+          if (c === '\\') {
+            var uvNext = src.charAt(i + 1);
+            if (uvNext === '\n') { i += 2; continue; }
+            if (uvNext !== '') { v += uvNext; i += 2; continue; }
+            i++; continue;
           }
+          v += c; i++;
         }
         out.push({ k: m[1], v: v });
         continue;
@@ -3018,6 +3018,7 @@
       if (!el) { APPLY_FAIL.push(id); return; }
       // CF 优选端口的「默认 443」在下拉框里是空值：命令里显式写 443 等价于默认，不当作未匹配
       if (el.tagName === 'SELECT' && /_cf_pt$/.test(id) && String(v) === '443') { el.value = ''; n++; return; }
+      var prev = el.value;
       el.value = v;
       if (el.tagName === 'SELECT' && el.value !== v) {
         // 下拉框选项里没有这个值：忽略大小写再试一次，仍不行就记下来（例如 ippz=20500 这类环境变量语义已变的值）
@@ -3025,7 +3026,12 @@
         [].forEach.call(el.options, function (o) {
           if (hit === null && String(o.value).toLowerCase() === String(v).toLowerCase()) hit = o.value;
         });
-        if (hit === null) { APPLY_FAIL.push(id + '=' + v); return; }
+        if (hit === null) {
+          // 赋值不存在的 option 会把 select 变成未选中（selectedIndex=-1，界面空白），恢复原选项
+          el.value = prev;
+          APPLY_FAIL.push(id + '=' + v);
+          return;
+        }
         el.value = hit;
       }
       n++;
@@ -3055,7 +3061,12 @@
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
     var argoModeRaw = String(e.ARGO_MODE || '').trim().toLowerCase();
-    var argoSepFields = !!(e.ARGO_VMESS_CF_HOST || e.ARGO_VMESS_CF_PT || e.ARGO_VLESS_CF_HOST || e.ARGO_VLESS_CF_PT || e.ARGO_TROJAN_CF_HOST || e.ARGO_TROJAN_CF_PT);
+    var argoFieldProtos = ['vmess', 'vless', 'trojan'].filter(function (x) {
+      var U = x.toUpperCase();
+      return !!(e['ARGO_' + U + '_CF_HOST'] || e['ARGO_' + U + '_CF_PT']);
+    });
+    // 显式 ARGO 列表存在时，只认列表里的协议（脚本不会因为残留的专属字段就启用未列出的协议）
+    var argoSepFields = (argo.length ? argoFieldProtos.filter(function (x) { return argo.indexOf(x) >= 0; }) : argoFieldProtos).length > 0;
     // 显式 ARGO_MODE=shared 优先于「出现专属字段即推断 separate」，避免把统一模式命令误改成分开模式
     var argoSep = argoModeRaw === 'separate' || (argoModeRaw !== 'shared' && argoSepFields);
     var argoMentioned = !!(argo.length || argoSep || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.CDN_HOST || e.CDN_PT || e.AGN || e.AGK || e.ARGO_PT);
@@ -3068,10 +3079,10 @@
       put('argo-on', 'on');
       put('argo-mode', argoSep ? 'separate' : 'shared');
       argo.forEach(function (x) { on('argo-' + x, true); });
-      ['vmess', 'vless', 'trojan'].forEach(function (x) {
-        var U = x.toUpperCase();
-        if (e['ARGO_' + U + '_CF_HOST'] || e['ARGO_' + U + '_CF_PT']) on('argo-' + x, true);
-      });
+      // 没写 argo 列表时，才根据专属字段推断协议；有列表时字段不能额外启用协议
+      if (!argo.length) {
+        argoFieldProtos.forEach(function (x) { on('argo-' + x, true); });
+      }
     }
     // 兼容脚本旧变量名 cdn_host / cdn_pt：argo_cf_host / argo_cf_pt 优先
     put('argo_cf_host', e.ARGO_CF_HOST || e.CDN_HOST);
@@ -3088,19 +3099,22 @@
     // 3) WS-CDN（分开模式只写各协议专属字段，含专属回源域名 SNI，必须一并识别为 separate）
     var ws = splitList(e.WS_CDN);
     var wsModeRaw = String(e.WS_CDN_MODE || '').trim().toLowerCase();
-    var wsSepFields = !!(e.WS_CDN_VMESS_CF_HOST || e.WS_CDN_VMESS_CF_PT || e.WS_CDN_VMESS_SNI ||
-      e.WS_CDN_VLESS_CF_HOST || e.WS_CDN_VLESS_CF_PT || e.WS_CDN_VLESS_SNI ||
-      e.WS_CDN_TROJAN_CF_HOST || e.WS_CDN_TROJAN_CF_PT || e.WS_CDN_TROJAN_SNI);
+    var wsFieldProtos = ['vmess', 'vless', 'trojan'].filter(function (x) {
+      var U = x.toUpperCase();
+      return !!(e['WS_CDN_' + U + '_CF_HOST'] || e['WS_CDN_' + U + '_CF_PT'] || e['WS_CDN_' + U + '_SNI']);
+    });
+    // 显式 WS_CDN 列表存在时，只认列表里的协议（残留的专属字段不会在脚本里启用未列出的协议）
+    var wsSepFields = (ws.length ? wsFieldProtos.filter(function (x) { return ws.indexOf(x) >= 0; }) : wsFieldProtos).length > 0;
     // 显式 WS_CDN_MODE=shared 优先于专属字段推断
     var wsSep = wsModeRaw === 'separate' || (wsModeRaw !== 'shared' && wsSepFields);
     if (ws.length || wsSep || wsSepFields || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
       put('ws-cdn-on', 'on');
       put('ws-cdn-mode', wsSep ? 'separate' : 'shared');
       ws.forEach(function (x) { on('ws-cdn-' + x, true); });
-      ['vmess', 'vless', 'trojan'].forEach(function (x) {
-        var U = x.toUpperCase();
-        if (e['WS_CDN_' + U + '_CF_HOST'] || e['WS_CDN_' + U + '_CF_PT'] || e['WS_CDN_' + U + '_SNI']) on('ws-cdn-' + x, true);
-      });
+      // 没写 ws_cdn 列表时，才根据专属字段推断协议；有列表时字段不能额外启用协议
+      if (!ws.length) {
+        wsFieldProtos.forEach(function (x) { on('ws-cdn-' + x, true); });
+      }
     }
     put('ws_cdn_cf_host', e.WS_CDN_CF_HOST);
     put('ws_cdn_sni', e.WS_CDN_SNI);
@@ -3186,6 +3200,7 @@
       if (v == null || v === '') return;
       var el = $id(id);
       if (!el) { APPLY_FAIL.push(id); return; }
+      var prev = el.value;
       el.value = v;
       if (el.tagName === 'SELECT' && el.value !== v) {
         // 下拉框选项里没有这个值：忽略大小写再试一次，仍不行就记下来（例如 ippz=20500 这类环境变量语义已变的值）
@@ -3193,7 +3208,12 @@
         [].forEach.call(el.options, function (o) {
           if (hit === null && String(o.value).toLowerCase() === String(v).toLowerCase()) hit = o.value;
         });
-        if (hit === null) { APPLY_FAIL.push(id + '=' + v); return; }
+        if (hit === null) {
+          // 赋值不存在的 option 会把 select 变成未选中（selectedIndex=-1，界面空白），恢复原选项
+          el.value = prev;
+          APPLY_FAIL.push(id + '=' + v);
+          return;
+        }
         el.value = hit;
       }
       n++;
@@ -3290,6 +3310,11 @@
       PARSE_ERR = '⚠️ 未识别的尾部动作「' + p.tail + '」：无法回填成界面里的设置，当前设置未改动。';
       return false;
     }
+    if (!p.tail && p.hasFetch) {
+      // 脚本无参数时进入交互菜单，不是 rep（覆盖重装）；界面没有「无动作」选项，不能静默改成 rep
+      PARSE_ERR = '⚠️ 命令缺少尾部动作（无参数会进入交互菜单，而不是安装）：请在命令末尾加上 rep / ins 等动作后再粘贴，当前设置未改动。';
+      return false;
+    }
     if (!p.hasFetch) {
       // 只有 KEY=… 变量时，至少要有一项界面认识的设置；否则（如粘贴 FOO=bar）拒绝回填，避免清空当前表单
       var known = tab === 'sb' ? SB_KNOWN_KEYS : MTP_KNOWN_KEYS;
@@ -3318,11 +3343,12 @@
     var mgBad = isMg && String($id('mg-out').value || '').indexOf('# ⚠️') === 0;
     var mainBad = !isMg && BUILD_ERR;
     var noteBad = mgBad || mainBad;
+    var noteWarn = noteBad || APPLY_FAIL.length > 0;
     var tailWhere = isMg
       ? (mgBad ? '，但子账号命令参数还不完整（见 ④ 的提示）' : '，子账号命令已生成在 ④ 的框里')
       : (mainBad ? '，但回填后的参数校验未通过（见下方命令框与顶部提示），未生成完整命令' : '，下方命令已按回填结果重新生成');
-    flashNote((noteBad ? '⚠️ ' : '✅ ') + '已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
-      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', !!APPLY_FAIL.length || noteBad);
+    flashNote((noteWarn ? '⚠️ ' : '✅ ') + '已按粘贴的命令回填 ' + n + ' 项设置（' + (tab === 'sb' ? 'sb.sh' : 'mtp-new.sh') +
+      (p.tail ? ' · ' + p.tail : '') + '）' + extra + tailWhere + '；请核对一遍再复制。', noteWarn);
     return true;
   }
 
