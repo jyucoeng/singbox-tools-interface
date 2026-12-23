@@ -2721,7 +2721,7 @@
     }
     // 找出一段命令里真正作为命令执行的下载器（跳过 sudo/env/nohup 等包装词）；
     // 不能直接在整段文本里搜 curl/wget，否则 URL 里含 wget/curl 字样（如 https://wget.example.com/sb.sh）会误判下载方式
-    function firstDownloaderWord(seg) {
+    function downloaderIndex(seg) {
       var i = 0;
       while (i < seg.length && isWrapperWord(seg[i])) {
         var wn = wrapperName(seg[i]);
@@ -2732,10 +2732,83 @@
           if (needArg && i < seg.length) i++;
         }
       }
-      return (i < seg.length && isDownloaderWord(seg[i])) ? wrapperName(seg[i]) : '';
+      return (i < seg.length && isDownloaderWord(seg[i])) ? i : -1;
+    }
+    function firstDownloaderWord(seg) {
+      var di = downloaderIndex(seg);
+      return di >= 0 ? wrapperName(seg[di]) : '';
     }
     function segHasDownloader(seg) {
       return !!firstDownloaderWord(seg);
+    }
+    // curl/wget 的选项参数（如 -H 头、--referer、-o 输出路径）里也可能带 sb.sh 链接，
+    // 这些不是下载来源；只把真正的 URL 操作数交给 detectScript 判断脚本类型。
+    var CURL_SHORT_ARG = 'AbcCdDeEFHKmoPQrTtUuwxXyYz';
+    var WGET_SHORT_ARG = 'aABDeIlOoPQRtTUwX';
+    var CURL_LONG_ARG = {};
+    ('header referer output user user-agent data data-ascii data-binary data-raw data-urlencode json form form-string ' +
+     'request max-time connect-timeout write-out cookie cookie-jar proxy proxy-user config cert key cacert capath ' +
+     'resolve connect-to interface limit-rate retry retry-delay retry-max-time range upload-file output-dir ' +
+     'dump-header proxy-header oauth2-bearer aws-sigv4 variable max-filesize max-redirs speed-limit speed-time ' +
+     'trace trace-ascii stderr netrc-file noproxy preproxy socks4 socks4a socks5 socks5-hostname tls-max ' +
+     'tls13-ciphers ciphers cert-type key-type pass pinnedpubkey pubkey hostpubmd5 hostpubsha256 krb service-name ' +
+     'delegation mail-from mail-rcpt mail-auth login-options ftp-account ftp-alternative-to-user ftp-method ' +
+     'ftp-port ftp-ssl-ccc-mode quote local-port dns-servers dns-interface dns-ipv4-addr dns-ipv6-addr doh-url ' +
+     'happy-eyeballs-timeout-ms keepalive-time keepalive-cnt expect100-timeout create-file-mode unix-socket ' +
+     'abstract-unix-socket alt-svc hsts etag-compare etag-save proto proto-default proto-redir crlfile curves ' +
+     'engine egd-file random-file tlsauthtype tlsuser tlspassword sasl-authzid ip-tos ech header-file ' +
+     'proxy-cacert proxy-capath proxy-cert proxy-cert-type proxy-ciphers proxy-crlfile proxy-key proxy-key-type ' +
+     'proxy-pass proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype proxy-tlspassword ' +
+     'proxy-tlsuser proxy1.0').split(' ').forEach(function (o) { CURL_LONG_ARG['--' + o] = 1; });
+    var WGET_LONG_ARG = {};
+    ('header user-agent referer output-document output-file append-output directory-prefix user password ' +
+     'http-user http-password post-data post-file body-data body-file method load-cookies save-cookies ' +
+     'ca-certificate certificate private-key ca-directory crl-file certificate-type private-key-type ciphers ' +
+     'secure-protocol tries timeout connect-timeout dns-timeout read-timeout wait quota limit-rate level accept ' +
+     'reject domains exclude-domains include-directories exclude-directories input-file base execute bind-address ' +
+     'local-encoding remote-encoding restrict-file-names cut-dirs default-page progress prefer-family warc-file ' +
+     'warc-header warc-max-size warc-cdx warc-dedup warc-tempdir hsts-file use-askpass ftp-user ftp-password ' +
+     'proxy-user proxy-password compression rejected-log').split(' ').forEach(function (o) { WGET_LONG_ARG['--' + o] = 1; });
+    function shortOptTakesNextArg(name, w) {
+      var cluster = w.slice(1);
+      var argChars = name === 'curl' ? CURL_SHORT_ARG : WGET_SHORT_ARG;
+      for (var k = 0; k < cluster.length; k++) {
+        if (argChars.indexOf(cluster.charAt(k)) >= 0) return k === cluster.length - 1;
+      }
+      return false;
+    }
+    function longOptTakesArg(name, opt) {
+      return (name === 'curl' ? CURL_LONG_ARG : WGET_LONG_ARG)[opt] === 1;
+    }
+    // 提取下载命令（curl/wget）的 URL 操作数：跳过选项及其参数，避免把 -H/--referer/-o 等参数里的
+    // URL 或本地文件名当成脚本来源；--url 的参数按 URL 处理。
+    function downloaderOperands(seg, di, name) {
+      var out = [], i = di + 1, endOpts = false;
+      while (i < seg.length) {
+        var w = seg[i];
+        if (!endOpts && w === '--') { endOpts = true; i++; continue; }
+        if (!endOpts && w.charAt(0) === '-' && w !== '-') {
+          if (w.indexOf('--') === 0) {
+            var eq = w.indexOf('=');
+            var opt = eq >= 0 ? w.slice(0, eq) : w;
+            if (eq >= 0) {
+              if (opt === '--url' && w.slice(eq + 1)) out.push(w.slice(eq + 1));
+              i++; continue;
+            }
+            if (opt === '--url') {
+              if (i + 1 < seg.length) out.push(seg[i + 1]);
+              i += 2; continue;
+            }
+            i += longOptTakesArg(name, opt) ? 2 : 1;
+            continue;
+          }
+          i += shortOptTakesNextArg(name, w) ? 2 : 1;
+          continue;
+        }
+        out.push(w);
+        i++;
+      }
+      return out;
     }
     // 同一段里可能用 ; / && 接了别的命令（如 cd /tmp; curl URL | bash），只看最后一个命令
     function lastCommand(seg) {
@@ -2751,9 +2824,11 @@
       return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)(?:.*)$/.test(w);
     }
     function redirNeedsArg(w) { return /^(?:&|\d*)?(?:>>?|<>|<<<|<<-|<<?)$/.test(w); }
-    // 只从下载命令的 URL 识别脚本名：避免把 tee / -o 的本地输出路径（如 /tmp/sb.sh）当成下载来源
+    // 只从下载命令的 URL 识别脚本名：避免把 tee / -o 的本地输出路径（如 /tmp/sb.sh）、
+    // -H/--referer 等选项参数里的 URL 当成下载来源
     function scriptFromCommandText(text) {
-      var toks = tokenizeCmd(String(text || '')).filter(function (x) { return typeof x === 'string'; });
+      var isToks = Object.prototype.toString.call(text) === '[object Array]';
+      var toks = isToks ? text.slice() : tokenizeCmd(String(text || '')).filter(function (x) { return typeof x === 'string'; });
       var cmdSegs = [[]];
       toks.forEach(function (w) {
         if (/^[;&|]+$/.test(w)) cmdSegs.push([]);
@@ -2761,20 +2836,16 @@
       });
       var sawDownloader = false;
       for (var ci = 0; ci < cmdSegs.length; ci++) {
-        if (!firstDownloaderWord(cmdSegs[ci])) continue;
+        var di = downloaderIndex(cmdSegs[ci]);
+        if (di < 0) continue;
         sawDownloader = true;
-        var urls = cmdSegs[ci].filter(function (w) { return w.indexOf('://') >= 0; });
-        if (urls.length) {
-          for (var uj = 0; uj < urls.length; uj++) {
-            var ds = detectScript(urls[uj]);
-            if (ds) return ds;
-          }
-        } else {
-          var segScript = detectScript(cmdSegs[ci].join(' '));
-          if (segScript) return segScript;
+        var urls = downloaderOperands(cmdSegs[ci], di, wrapperName(cmdSegs[ci][di]));
+        for (var uj = 0; uj < urls.length; uj++) {
+          var ds = detectScript(urls[uj]);
+          if (ds) return ds;
         }
       }
-      return sawDownloader ? '' : detectScript(text);
+      return sawDownloader ? '' : detectScript(isToks ? toks.join(' ') : text);
     }
     fetchTokens.forEach(function (t) {
       if (!fetchScript) fetchScript = scriptFromCommandText(t.indexOf('<(') === 0 ? t.slice(2, -1) : t);
@@ -2806,13 +2877,16 @@
           sawShell = true;
           var joinedLeft = before.map(function (s) { return s.join(' '); }).join(' | ');
           var fetchCmd = '';
+          var fetchCmdToks = null;
           before.forEach(function (s) {
             var lc = lastCommand(s);
-            if (firstDownloaderWord(lc)) fetchCmd = lc.join(' ');
+            if (firstDownloaderWord(lc)) { fetchCmd = lc.join(' '); fetchCmdToks = lc; }
           });
           hasFetchToken = true;
           fetchToken = fetchCmd || joinedLeft;
-          fetchScript = scriptFromCommandText(fetchCmd || joinedLeft);
+          // 传 token 数组而不是重新拼接的字符串：保留 -H 等选项参数里的空格边界，
+          // 避免把引号里的头/URL 拆成独立的 URL 操作数
+          fetchScript = scriptFromCommandText(fetchCmdToks || fetchCmd || joinedLeft);
           pipeRest = seg.slice(ri + 1);
           while (pipeRest.length && isShellOpt(pipeRest[0])) {
             var pOpt = pipeRest[0];
@@ -2845,7 +2919,7 @@
           var lseg = localSegs[lsi];
           if (!segHasDownloader(lseg)) continue;
           if (!lseg.some(function (x) { return x.indexOf(localScriptWord) >= 0; })) continue;
-          script = scriptFromCommandText(lseg.join(' '));
+          script = scriptFromCommandText(lseg);
           if (!script) { localScriptWord = ''; hasFetchToken = true; }
           break;
         }
@@ -3087,6 +3161,8 @@
     if (tuneRaw !== undefined) put('os-tune-on', isTrueVal(tuneRaw) ? '' : '0');
     // 2) Argo：列表 → 勾选框；分开/统一模式；专属字段
     var argo = splitList(e.ARGO);
+    // 显式写了 argo=''（或只有空白）表示明确不启用 Argo：脚本不会因残留的专属字段启用协议
+    var argoExplicitEmpty = Object.prototype.hasOwnProperty.call(e, 'ARGO') && !argo.length;
     var argoModeRaw = String(e.ARGO_MODE || '').trim().toLowerCase();
     var argoFieldProtos = ['vmess', 'vless', 'trojan'].filter(function (x) {
       var U = x.toUpperCase();
@@ -3096,7 +3172,7 @@
     var argoSepFields = (argo.length ? argoFieldProtos.filter(function (x) { return argo.indexOf(x) >= 0; }) : argoFieldProtos).length > 0;
     // 显式 ARGO_MODE=shared 优先于「出现专属字段即推断 separate」，避免把统一模式命令误改成分开模式
     var argoSep = argoModeRaw === 'separate' || (argoModeRaw !== 'shared' && argoSepFields);
-    var argoMentioned = !!(argo.length || argoSep || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.CDN_HOST || e.CDN_PT || e.AGN || e.AGK || e.ARGO_PT);
+    var argoMentioned = !argoExplicitEmpty && !!(argo.length || argoSepFields || e.ARGO_CF_HOST || e.ARGO_CF_PT || e.CDN_HOST || e.CDN_PT || e.AGN || e.AGK || e.ARGO_PT);
     // 隧道类型：显式 TUNNEL_TYPE 优先；带 agn/agk 视为固定隧道；只出现 argo 参数（无 agn/agk）则生成时用的是临时隧道
     var tunnelType = String(e.TUNNEL_TYPE || '').trim().toLowerCase();
     if (tunnelType === 'tmp' || tunnelType === 'temporary' || tunnelType === 'temp') put('tunnel-type', 'tmp');
@@ -3125,6 +3201,8 @@
 
     // 3) WS-CDN（分开模式只写各协议专属字段，含专属回源域名 SNI，必须一并识别为 separate）
     var ws = splitList(e.WS_CDN);
+    // 显式写了 ws_cdn=''（或只有空白）表示明确不启用 WS-CDN：脚本不会因残留的专属字段启用协议
+    var wsExplicitEmpty = Object.prototype.hasOwnProperty.call(e, 'WS_CDN') && !ws.length;
     var wsModeRaw = String(e.WS_CDN_MODE || '').trim().toLowerCase();
     var wsFieldProtos = ['vmess', 'vless', 'trojan'].filter(function (x) {
       var U = x.toUpperCase();
@@ -3134,7 +3212,7 @@
     var wsSepFields = (ws.length ? wsFieldProtos.filter(function (x) { return ws.indexOf(x) >= 0; }) : wsFieldProtos).length > 0;
     // 显式 WS_CDN_MODE=shared 优先于专属字段推断
     var wsSep = wsModeRaw === 'separate' || (wsModeRaw !== 'shared' && wsSepFields);
-    if (ws.length || wsSep || wsSepFields || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT) {
+    if (!wsExplicitEmpty && (ws.length || wsSepFields || e.WS_CDN_CF_HOST || e.WS_CDN_SNI || e.WS_CDN_CF_PT)) {
       put('ws-cdn-on', 'on');
       put('ws-cdn-mode', wsSep ? 'separate' : 'shared');
       ws.forEach(function (x) { on('ws-cdn-' + x, true); });
@@ -3283,9 +3361,12 @@
       return done();
     }
     // mtp-new.sh install_selected 同时接受 telemt / rust / telemt-rust 为 Telemt 后端，go / mtg / mtg-go 为 Go 后端
+    var installModeKeyPresent = Object.prototype.hasOwnProperty.call(e, 'INSTALL_MODE');
     var installMode = String(e.INSTALL_MODE || '').trim().toLowerCase();
     var telemtAlias = installMode === 'telemt' || installMode === 'rust' || installMode === 'telemt-rust';
-    var explicitGo = installMode === 'go' || installMode === 'mtg' || installMode === 'mtg-go';
+    // 显式 INSTALL_MODE='' 在脚本里走 ${INSTALL_MODE:-go} 的 Go 默认分支，不能按 Telemt 参数反推成 Telemt
+    var explicitGo = installMode === 'go' || installMode === 'mtg' || installMode === 'mtg-go' ||
+      (installModeKeyPresent && installMode === '');
     var installModeInvalid = !!installMode && !telemtAlias && !explicitGo;
     // 没写 INSTALL_MODE（或写了非 go 值）但带了非空 Telemt 专属参数时，按 Telemt 安装命令回填，避免这些设置被静默丢弃
     var hasTelemtInstallKeys = !!(e.TELEMT_USER || e.TELEMT_QUOTA || e.TELEMT_EXPIRE ||
